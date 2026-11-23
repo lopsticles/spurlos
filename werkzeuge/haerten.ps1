@@ -69,6 +69,13 @@ foreach ($d in $dateien | Where-Object { Test-Path $_ }) {
     }
 }
 Write-Host "Firewall: $(@($dateien).Count) Programmdateien gesperrt (ein- und ausgehend)" -ForegroundColor Green
+$fremd = Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -ErrorAction SilentlyContinue |
+    Where-Object displayName -notmatch "Windows"
+if ($fremd) {
+    Write-Host ("ACHTUNG: Aktive Fremd-Firewall ({0}) - die Windows-Firewall-Regeln oben werden dann NICHT angewendet." -f ($fremd.displayName -join ", ")) -ForegroundColor Yellow
+    Write-Host "Das Programm sperrt sein Netz zusaetzlich selbst (toter Proxy + keine Namensaufloesung)." -ForegroundColor Yellow
+    Write-Host "Fuer die zweite Schicht dort sperren: VideoEditor.exe, ffmpeg.exe, ffprobe.exe, webview2\msedgewebview2.exe" -ForegroundColor Yellow
+}
 
 Write-Host "Auslagerungsdatei wird beim Herunterfahren geleert:  ja" -ForegroundColor Green
 Write-Host "Keine Absturzabbilder fuer: $($programme -join ', ')" -ForegroundColor Green

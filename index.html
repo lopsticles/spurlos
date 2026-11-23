@@ -9,9 +9,10 @@
   <body>
     <header class="kopf">
       <div class="marke">VideoEditor</div>
-      <button id="btn-import" class="knopf primaer" title="Medien importieren (Strg+I)">＋ Importieren</button>
+      <button id="btn-import" class="knopf" title="Medien importieren (Strg+I)">＋ Importieren</button>
       <div class="kopf-rechts">
         <span id="status" class="status"></span>
+        <button id="btn-export" class="knopf primaer" title="Exportieren (Strg+E)">⤓ Exportieren</button>
       </div>
     </header>
 
@@ -27,8 +28,13 @@
       </section>
 
       <section class="player" aria-label="Vorschau">
+        <div class="player-kopf"><span id="modus" class="modus-schild">–</span><span id="modus-name" class="leise"></span></div>
         <div class="buehne" id="buehne">
-          <video id="video" preload="auto" playsinline disablepictureinpicture disableremoteplayback crossorigin="anonymous"></video>
+          <div class="leinwand" id="leinwand">
+            <video id="video-a" preload="auto" playsinline disablepictureinpicture disableremoteplayback crossorigin="anonymous"></video>
+            <video id="video-b" preload="auto" playsinline disablepictureinpicture disableremoteplayback crossorigin="anonymous"></video>
+            <img id="standbild" alt="" crossorigin="anonymous" />
+          </div>
           <div class="buehne-hinweis" id="buehne-hinweis">Kein Clip ausgewählt</div>
           <pre class="statistik" id="statistik" hidden></pre>
         </div>
@@ -57,10 +63,69 @@
     </main>
 
     <section class="timeline" aria-label="Timeline">
-      <div class="panel-kopf">Timeline</div>
-      <div class="timeline-platzhalter">Stufe 2: anordnen, schneiden (S), trimmen, Undo/Redo, Zoom, Export</div>
+      <div class="zl-werkzeuge">
+        <button class="knopf icon" id="zl-undo" title="Rückgängig (Strg+Z)">↶</button>
+        <button class="knopf icon" id="zl-redo" title="Wiederholen (Strg+Y)">↷</button>
+        <span class="trenner"></span>
+        <button class="knopf" id="zl-teilen" title="Am Abspielkopf teilen (S)">✂ Teilen</button>
+        <button class="knopf" id="zl-loeschen" title="Ausgewählten Clip löschen (Entf)">🗑 Löschen</button>
+        <span class="trenner"></span>
+        <button class="knopf icon" id="zl-zoom-aus" title="Herauszoomen (−)">−</button>
+        <input type="range" id="zl-zoom" min="0" max="100" step="0.5" title="Zoom (Strg+Mausrad)" />
+        <button class="knopf icon" id="zl-zoom-ein" title="Hineinzoomen (+)">＋</button>
+        <button class="knopf" id="zl-anpassen" title="Ganze Timeline zeigen (Umschalt+Z)">⤢ Anpassen</button>
+        <span class="zl-dauer leise" id="zl-dauer"></span>
+      </div>
+      <div class="zl-scroll" id="zl-scroll"></div>
     </section>
 
+    <!-- Export -->
+    <div class="dialog-hintergrund" id="ex-dialog" hidden>
+      <div class="dialog" role="dialog" aria-labelledby="ex-titel">
+        <h2 id="ex-titel">Exportieren</h2>
+        <div id="ex-einstellungen">
+          <label>Auflösung <select id="ex-aufloesung"></select></label>
+          <label>Bildrate <select id="ex-fps"></select></label>
+          <label>Codec
+            <select id="ex-codec">
+              <option value="h264">H.264 – überall abspielbar</option>
+              <option value="hevc">HEVC – etwa halbe Dateigröße</option>
+              <option value="av1">AV1 – am kleinsten, nur neuere Geräte</option>
+            </select>
+          </label>
+          <label>Qualität
+            <select id="ex-qualitaet">
+              <option value="hoch">Hoch</option>
+              <option value="mittel" selected>Mittel</option>
+              <option value="klein">Klein (kleinere Datei)</option>
+            </select>
+          </label>
+          <label id="ex-hdr-zeile">HDR
+            <select id="ex-hdr">
+              <option value="sdr" selected>In SDR umwandeln (überall richtig)</option>
+              <option value="behalten">HDR behalten</option>
+            </select>
+          </label>
+          <p class="leise klein" id="ex-info"></p>
+          <p class="leise klein">Das Ergebnis ist eine <b>neue Datei</b>. Die Originale bleiben unberührt, es entstehen keine Zwischendateien.</p>
+        </div>
+        <div id="ex-fortschritt" hidden>
+          <p class="klein leise">Ziel: <span id="ex-ziel"></span></p>
+          <div class="balken"><div class="balken-fuell" id="ex-balken-fuell"></div></div>
+          <p class="klein" id="ex-prozent"></p>
+        </div>
+        <div id="ex-fehler-box" hidden>
+          <p>Der Export ist fehlgeschlagen. Die unfertige Datei wurde gelöscht.</p>
+          <pre class="fehlertext" id="ex-fehler"></pre>
+        </div>
+        <div class="dialog-knoepfe">
+          <button class="knopf" id="ex-abbrechen">Abbrechen</button>
+          <button class="knopf primaer" id="ex-start">Speichern unter …</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="ziehbild" class="ziehbild" hidden></div>
     <div id="meldungen" class="meldungen" aria-live="polite"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

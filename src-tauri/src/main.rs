@@ -1,6 +1,7 @@
 // Im Release kein Konsolenfenster.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export;
 mod haertung;
 mod medien;
 mod pfade;
@@ -26,6 +27,9 @@ const ENDUNGEN: &[&str] = &[
 struct ImportErgebnis {
     medien: Vec<MedienInfo>,
     fehler: Vec<String>,
+    /// Nur Debug-Test: nach dem Import automatisch exportieren.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    test_export: bool,
 }
 
 #[derive(Serialize)]
@@ -63,10 +67,12 @@ async fn test_import(app: AppHandle) -> ImportErgebnis {
     #[cfg(debug_assertions)]
     if let Ok(liste) = std::env::var("VIDEOEDITOR_TESTIMPORT") {
         let pfade = liste.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-        return importieren(&app, pfade).await;
+        let mut erg = importieren(&app, pfade).await;
+        erg.test_export = std::env::var("VIDEOEDITOR_TESTEXPORT").is_ok();
+        return erg;
     }
     let _ = app;
-    ImportErgebnis { medien: vec![], fehler: vec![] }
+    ImportErgebnis { medien: vec![], fehler: vec![], test_export: false }
 }
 
 #[tauri::command]
@@ -83,7 +89,7 @@ async fn importieren(app: &AppHandle, pfade: Vec<PathBuf>) -> ImportErgebnis {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let z = app.state::<Zustand>();
-        let mut erg = ImportErgebnis { medien: vec![], fehler: vec![] };
+        let mut erg = ImportErgebnis { medien: vec![], fehler: vec![], test_export: false };
         let Some(ffprobe) = z.pfade.ffprobe.clone() else {
             erg.fehler.push("ffprobe.exe fehlt im Programmordner".into());
             return erg;
@@ -94,7 +100,10 @@ async fn importieren(app: &AppHandle, pfade: Vec<PathBuf>) -> ImportErgebnis {
             }
             let id = z.freigaben.freigeben(&p);
             match medien::analysieren(&ffprobe, &p, id) {
-                Ok(info) => erg.medien.push(info),
+                Ok(info) => {
+                    z.freigaben.merken(&info);
+                    erg.medien.push(info)
+                }
                 Err(e) => erg.fehler.push(format!(
                     "{}: {e}",
                     p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
@@ -104,7 +113,7 @@ async fn importieren(app: &AppHandle, pfade: Vec<PathBuf>) -> ImportErgebnis {
         erg
     })
     .await
-    .unwrap_or(ImportErgebnis { medien: vec![], fehler: vec!["Import abgebrochen".into()] })
+    .unwrap_or(ImportErgebnis { medien: vec![], fehler: vec!["Import abgebrochen".into()], test_export: false })
 }
 
 fn navigation_erlaubt(url: &tauri::Url) -> bool {
@@ -132,6 +141,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Zustand { pfade, freigaben: Freigaben::default() })
+        .manage(export::ExportZustand::default())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, anfrage, antwort| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -139,7 +149,13 @@ fn main() {
                 antwort.respond(medien::protokoll_antwort(&z.freigaben, &anfrage));
             });
         })
-        .invoke_handler(tauri::generate_handler![import_files, app_info, test_import])
+        .invoke_handler(tauri::generate_handler![
+            import_files,
+            app_info,
+            test_import,
+            export::export_starten,
+            export::export_abbrechen
+        ])
         .setup(move |app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("VideoEditor")
@@ -168,6 +184,8 @@ fn main() {
 
     app.run(|app, ereignis| {
         if let RunEvent::Exit = ereignis {
+            // Laufender Export: abbrechen und die unfertige Datei loeschen.
+            export::abbrechen(app, true);
             let z = app.state::<Zustand>();
             haertung::webview_profil_aufraeumen(&z.pfade.webview_profil);
         }

@@ -35,15 +35,44 @@ Automatischer Test im Debug-Build: `$env:VIDEOEDITOR_TESTIMPORT = "C:\a.mp4;C:\b
 importiert beim Start und spielt ab (Statistik mit verworfenen Bildern eingeblendet).
 Im Release-Build ist das ausgebaut.
 
+## Netz
+
+- WebView2 startet mit totem Proxy (`127.0.0.1:9`) und `--host-resolver-rules=MAP * ~NOTFOUND`
+  – alles, was über den Chromium-Netzstapel läuft, kommt nicht raus.
+- ffmpeg/ffprobe nur mit `-protocol_whitelist file`.
+- **Rest:** Der WebView2-Browserprozess baut trotzdem gelegentlich eine HTTPS-Verbindung zu
+  Microsoft 365 (52.97/52.98.x.x) über die Windows-Netzwerkschicht auf (vermutlich
+  Konto-/SSO-Abfrage). Das lässt sich nur per Firewall sperren. Auf diesem PC ist Norton 360
+  die aktive Firewall → dort `webview2\msedgewebview2.exe` (und die übrigen Programmdateien)
+  sperren. `werkzeuge\haerten.ps1` setzt die Windows-Firewall-Regeln, die ohne Fremd-Firewall greifen.
+
 ## Tasten
 
 | Taste | Funktion |
 |---|---|
-| Leertaste | Abspielen / Pause |
+| Leertaste | Abspielen / Pause (Quelle oder Timeline) |
 | ← / → | ein Bild zurück / vor |
 | Umschalt + ← / → | eine Sekunde |
 | J / K / L | 5 s zurück / Pause / abspielen |
 | Pos1 / Ende | Anfang / Ende |
+| S | am Abspielkopf teilen |
+| Entf | ausgewählten Clip löschen (Lücke schließt sich) |
+| Strg + Z / Strg + Y | Rückgängig / Wiederholen |
+| + / − , Strg + Mausrad | Timeline zoomen |
+| Umschalt + Z | ganze Timeline zeigen |
 | M | Ton an/aus |
 | I | Wiedergabe-Statistik |
 | Strg + I | Importieren |
+| Strg + E | Exportieren |
+
+## Timeline (Stufe 2)
+
+- Magnetische Hauptspur: Clips liegen lückenlos hintereinander.
+- Clip aus dem Medienbereich ziehen (Einfügemarke zeigt die Stelle), doppelklicken oder ＋ (anhängen).
+- Clip ziehen = verschieben, Kante ziehen = trimmen (rechte Kante rastet am Abspielkopf ein).
+- Export: ein ffmpeg-Aufruf, Filtergraph aus der Timeline, Hardware-Dekodierung (d3d11va)
+  und -Kodierung (QSV) auf der Arc, VFR → feste Bildrate, HDR → SDR per Tonemapping
+  (oder HDR behalten bei HEVC/AV1), keine Metadaten der Quellen (GPS!). Abbruch oder Fehler
+  löschen die unfertige Zieldatei.
+- Debug-Test: `VIDEOEDITOR_TESTEXPORT=C:\ziel.mp4` zusätzlich zu `VIDEOEDITOR_TESTIMPORT`
+  teilt, löscht und exportiert automatisch.

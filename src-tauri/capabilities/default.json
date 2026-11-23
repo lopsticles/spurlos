@@ -7,6 +7,8 @@
     "allow-import-files",
     "allow-app-info",
     "allow-test-import",
+    "allow-export-starten",
+    "allow-export-abbrechen",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

@@ -54,6 +54,12 @@ pub const WEBVIEW_ARGS: &str = concat!(
     "--disable-breakpad ",
     "--disable-crash-reporter ",
     "--no-default-browser-check ",
+    // Netzsperre im Programm selbst (wirkt auch, wenn eine Fremd-Firewall wie Norton
+    // die Windows-Firewall-Regeln ersetzt): jede echte Anfrage geht an einen toten
+    // Proxy, und kein Hostname laesst sich aufloesen. Die eigenen Schemata
+    // (tauri.localhost, media.localhost) faengt WebView2 vorher ab.
+    "--proxy-server=http://127.0.0.1:9 ",
+    "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1\" ",
     "--autoplay-policy=no-user-gesture-required"
 );
 

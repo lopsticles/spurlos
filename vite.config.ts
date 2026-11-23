@@ -7,7 +7,7 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/**", "**/vendor/**", "**/_downloads/**"] },
+    watch: { ignored: ["**/src-tauri/**", "**/vendor/**", "**/_downloads/**", "**/release/**", "**/daten/**"] },
   },
   build: {
     target: "es2022",

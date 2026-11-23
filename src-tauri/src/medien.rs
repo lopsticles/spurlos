@@ -26,6 +26,7 @@ struct FreigabenInner {
     naechste: u32,
     nach_id: HashMap<u32, PathBuf>,
     nach_pfad: HashMap<PathBuf, u32>,
+    infos: HashMap<u32, MedienInfo>,
 }
 
 impl Freigaben {
@@ -44,6 +45,23 @@ impl Freigaben {
 
     pub fn pfad(&self, id: u32) -> Option<PathBuf> {
         self.inner.lock().unwrap().nach_id.get(&id).cloned()
+    }
+
+    pub fn merken(&self, info: &MedienInfo) {
+        self.inner.lock().unwrap().infos.insert(info.id, info.clone());
+    }
+
+    pub fn info(&self, id: u32) -> Option<MedienInfo> {
+        self.inner.lock().unwrap().infos.get(&id).cloned()
+    }
+
+    /// Ist `pfad` eine der freigegebenen Quelldateien? (Export darf kein Original ueberschreiben.)
+    pub fn ist_quelle(&self, pfad: &Path) -> bool {
+        let g = self.inner.lock().unwrap();
+        let ziel = std::fs::canonicalize(pfad).ok();
+        g.nach_id.values().any(|q| {
+            q == pfad || (ziel.is_some() && std::fs::canonicalize(q).ok() == ziel)
+        })
     }
 }
 
@@ -95,7 +113,8 @@ pub struct AudioInfo {
 
 pub fn analysieren(ffprobe: &Path, pfad: &Path, id: u32) -> Result<MedienInfo, String> {
     let mut cmd = Command::new(ffprobe);
-    cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+    cmd.args(["-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg("-i")
         .arg(pfad);
     ohne_konsole(&mut cmd);
     let out = cmd.output().map_err(|e| format!("ffprobe nicht startbar: {e}"))?;
