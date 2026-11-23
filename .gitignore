@@ -1,0 +1,14 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+vendor/
+_downloads/
+release/
+# Laufzeitdaten (WebView2-Profil, Projekte) gehoeren nicht ins Repo
+daten/
+# Videos nie ins Repo
+*.mp4
+*.mov
+*.mkv
+*.m4a
