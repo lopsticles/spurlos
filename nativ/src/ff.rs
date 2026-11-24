@@ -211,6 +211,7 @@ pub struct QuellInfo {
     pub hat_audio: bool,
     /// 0 Software, 1 d3d11va, 2 d3d12va
     pub hw: i32,
+    #[allow(dead_code)]
     pub dauer: f64,
     pub bild_dauer: f64,
     pub decoder: String,
@@ -363,5 +364,48 @@ impl Quelle {
     }
     pub fn audio_zuruecksetzen(&self) {
         unsafe { ve_audio_zuruecksetzen(self.0) }
+    }
+}
+
+// ================================================================ Vorschaubilder
+
+extern "C" {
+    fn ve_vorschau_oeffnen(pfad: *const c_char, fehler: *mut c_char, n: c_int) -> *mut VeQuelleRoh;
+    fn ve_vorschau_bild(q: *mut VeQuelleRoh, sek: f64, breite: c_int, hoehe: c_int, bgra: *mut u8) -> c_int;
+}
+
+/// Datei fuer Filmstreifen-Bilder (Software, nur Schluesselbilder)
+pub struct Vorschau(Quelle);
+
+impl Vorschau {
+    pub fn oeffnen(pfad: &std::path::Path) -> Result<Vorschau, String> {
+        let pfad_c = CString::new(pfad.to_string_lossy().as_bytes()).map_err(|_| "ungültiger Dateiname".to_string())?;
+        let mut fehler = [0 as c_char; 256];
+        let q = unsafe { ve_vorschau_oeffnen(pfad_c.as_ptr(), fehler.as_mut_ptr(), fehler.len() as c_int) };
+        if q.is_null() {
+            return Err(text(&fehler));
+        }
+        Ok(Vorschau(Quelle(q)))
+    }
+
+    /// Schluesselbild an/vor `sek` als BGRA (`breite` x `hoehe`, ohne Drehung)
+    pub fn bild(&self, sek: f64, breite: u32, hoehe: u32) -> Option<Vec<u8>> {
+        let mut v = vec![0u8; breite as usize * hoehe as usize * 4];
+        let rc = unsafe { ve_vorschau_bild((self.0).0, sek, breite as c_int, hoehe as c_int, v.as_mut_ptr()) };
+        (rc == 0).then_some(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn vorschau_png() {
+        let p = std::env::var("VORSCHAU_TEST").unwrap();
+        super::init();
+        let v = super::Vorschau::oeffnen(std::path::Path::new(&p)).unwrap();
+        eprintln!("offen");
+        let b = v.bild(0.0, 148, 112);
+        eprintln!("bild {:?}", b.map(|b| b.len()));
     }
 }

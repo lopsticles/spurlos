@@ -22,6 +22,7 @@
 #include <libavutil/hwcontext_d3d12va.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 
@@ -45,6 +46,8 @@ typedef struct Rueckleser {
     ID3D12Resource *zwischen;   /* im Grafikspeicher */
     ID3D12Resource *puffer;     /* Ruecklesepuffer (RAM) */
     UINT64 puffer_groesse;
+    AVBufferPool *pool;         /* Bildspeicher im RAM, wiederverwendet */
+    int pool_groesse;
 } Rueckleser;
 
 struct VeQuelle {
@@ -97,6 +100,7 @@ static int hw_unterstuetzt(const AVCodec *codec, enum AVHWDeviceType typ)
 
 static void rueckleser_frei(Rueckleser *r)
 {
+    av_buffer_pool_uninit(&r->pool);
     if (r->puffer) ID3D12Resource_Release(r->puffer);
     if (r->zwischen) ID3D12Resource_Release(r->zwischen);
     if (r->liste) ID3D12GraphicsCommandList_Release(r->liste);
@@ -155,10 +159,21 @@ static int hw_geraet(VeQuelle *q, int art)
 static AVCodecContext *dekoder_oeffnen(const AVStream *st, VeQuelle *q, int hw, int *hw_an)
 {
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
+    const AVCodec *gpu_codec = codec;
     AVCodecContext *c;
     int art = hw_an ? hw : 0;
     if (hw_an) *hw_an = 0;
     if (!codec) return NULL;
+    /* AV1: FFmpeg nimmt sonst libdav1d (nur Software); der eigene "av1"-Dekoder
+     * kann die GPU nutzen, aber nur mit ihr dekodieren. */
+    if (art > 0 && st->codecpar->codec_id == AV_CODEC_ID_AV1) {
+        const AVCodec *n = avcodec_find_decoder_by_name("av1");
+        if (n) gpu_codec = n;
+    }
+    /* Beste verfuegbare Stufe: D3D12 -> D3D11 -> Software */
+    while (art > 0 && !(hw_unterstuetzt(gpu_codec, art == HW_D3D12 ? AV_HWDEVICE_TYPE_D3D12VA : AV_HWDEVICE_TYPE_D3D11VA) && hw_geraet(q, art)))
+        art--;
+    if (art > 0) codec = gpu_codec;
     c = avcodec_alloc_context3(codec);
     if (!c) return NULL;
     if (avcodec_parameters_to_context(c, st->codecpar) < 0) {
@@ -166,9 +181,6 @@ static AVCodecContext *dekoder_oeffnen(const AVStream *st, VeQuelle *q, int hw, 
         return NULL;
     }
     c->pkt_timebase = st->time_base;
-    /* Beste verfuegbare Stufe: D3D12 -> D3D11 -> Software */
-    while (art > 0 && !(hw_unterstuetzt(codec, art == HW_D3D12 ? AV_HWDEVICE_TYPE_D3D12VA : AV_HWDEVICE_TYPE_D3D11VA) && hw_geraet(q, art)))
-        art--;
     if (art > 0) {
         hw = art;
         q->hw_art = hw;
@@ -178,7 +190,8 @@ static AVCodecContext *dekoder_oeffnen(const AVStream *st, VeQuelle *q, int hw, 
         c->thread_count = 1;
         *hw_an = hw;
     } else {
-        c->thread_count = 0; /* automatisch */
+        /* hw < 0: Vorschaubilder, ein Faden (laeuft neben dem Player) */
+        c->thread_count = hw < 0 ? 1 : 0;
     }
     if (avcodec_open2(c, codec, NULL) < 0) {
         avcodec_free_context(&c);
@@ -335,24 +348,46 @@ static AVFrame *umwandeln(VeQuelle *q, AVFrame *ein)
 {
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)ein->format);
     int tief = d ? d->comp[0].depth : 8;
+    int rgb = d && (d->flags & AV_PIX_FMT_FLAG_RGB);
+    /* yuvj* (JPEG) sind immer voller Bereich */
+    int voll = ein->color_range == AVCOL_RANGE_JPEG || ein->format == AV_PIX_FMT_YUVJ420P ||
+               ein->format == AV_PIX_FMT_YUVJ422P || ein->format == AV_PIX_FMT_YUVJ444P;
     AVFrame *ziel = av_frame_alloc();
     if (!ziel) return NULL;
     ziel->format = tief > 8 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
     ziel->width = ein->width;
     ziel->height = ein->height;
-    if (d && (d->flags & AV_PIX_FMT_FLAG_RGB)) {
+    if (av_frame_get_buffer(ziel, 0) < 0) {
+        av_frame_free(&ziel);
+        return NULL;
+    }
+    /* Klassische swscale-API. Die neue "dynamische" (sws_scale_frame) ist bei
+     * gleichzeitiger Nutzung aus mehreren Faeden abgestuerzt (Filmstreifen). */
+    q->sws = sws_getCachedContext(q->sws, ein->width, ein->height, (enum AVPixelFormat)ein->format,
+                                  ziel->width, ziel->height, (enum AVPixelFormat)ziel->format,
+                                  SWS_BILINEAR, NULL, NULL, NULL);
+    if (!q->sws) {
+        av_frame_free(&ziel);
+        return NULL;
+    }
+    if (rgb) {
+        /* Bilder (PNG): nach BT.709, begrenzter Bereich */
+        sws_setColorspaceDetails(q->sws, sws_getCoefficients(SWS_CS_DEFAULT), 1,
+                                 sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16);
         ziel->colorspace = AVCOL_SPC_BT709;
         ziel->color_range = AVCOL_RANGE_MPEG;
         ziel->color_primaries = AVCOL_PRI_BT709;
         ziel->color_trc = AVCOL_TRC_BT709;
     } else {
+        /* nur umpacken: Bereich und Matrix bleiben */
+        const int *k = sws_getCoefficients(SWS_CS_DEFAULT);
+        sws_setColorspaceDetails(q->sws, k, voll, k, voll, 0, 1 << 16, 1 << 16);
         ziel->colorspace = ein->colorspace;
-        ziel->color_range = ein->color_range == AVCOL_RANGE_JPEG ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+        ziel->color_range = voll ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         ziel->color_primaries = ein->color_primaries;
         ziel->color_trc = ein->color_trc;
     }
-    if (!q->sws) q->sws = sws_alloc_context();
-    if (!q->sws || sws_scale_frame(q->sws, ziel, ein) < 0) {
+    if (sws_scale(q->sws, (const uint8_t *const *)ein->data, ein->linesize, 0, ein->height, ziel->data, ziel->linesize) <= 0) {
         av_frame_free(&ziel);
         return NULL;
     }
@@ -447,9 +482,25 @@ static AVFrame *d3d12_holen(VeQuelle *q, const AVFrame *roh)
     aus->format = fc->sw_format;
     aus->width = roh->width;
     aus->height = roh->height;
-    if (av_frame_get_buffer(aus, 0) < 0) {
-        av_frame_free(&aus);
-        return NULL;
+    {
+        /* Speicher aus einem Pool: ein 4K-Bild hat bis zu 24 MB, jedes Mal neu
+         * anlegen kostet Seitenfehler (Millisekunden). */
+        int groesse = av_image_get_buffer_size((enum AVPixelFormat)aus->format, aus->width, aus->height, 64);
+        if (groesse <= 0) {
+            av_frame_free(&aus);
+            return NULL;
+        }
+        if (!r->pool || r->pool_groesse != groesse) {
+            av_buffer_pool_uninit(&r->pool);
+            r->pool = av_buffer_pool_init((size_t)groesse, NULL);
+            r->pool_groesse = groesse;
+        }
+        aus->buf[0] = r->pool ? av_buffer_pool_get(r->pool) : NULL;
+        if (!aus->buf[0] || av_image_fill_arrays(aus->data, aus->linesize, aus->buf[0]->data, (enum AVPixelFormat)aus->format,
+                                                 aus->width, aus->height, 64) < 0) {
+            av_frame_free(&aus);
+            return NULL;
+        }
     }
     lesen.Begin = 0;
     lesen.End = (SIZE_T)noetig;
@@ -478,6 +529,7 @@ int ve_video_empfangen(VeQuelle *q, VeBild **bild, double verwerfen_bis)
     int rc, hw = 0;
 
     *bild = NULL;
+    if (!q->vdec) return 2; /* Datei ohne Bild */
     rc = avcodec_receive_frame(q->vdec, roh);
     if (rc == AVERROR(EAGAIN)) return 1;
     if (rc == AVERROR_EOF) return 2;
@@ -571,6 +623,7 @@ int ve_audio_empfangen(VeQuelle *q, VeTon **ton)
     AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
 
     *ton = NULL;
+    if (!q->adec) return 2; /* Datei ohne Ton */
     rc = avcodec_receive_frame(q->adec, f);
     if (rc == AVERROR(EAGAIN)) return 1;
     if (rc == AVERROR_EOF) return 2;
@@ -629,4 +682,63 @@ void ve_audio_zuruecksetzen(VeQuelle *q)
 {
     if (q->adec) avcodec_flush_buffers(q->adec);
     swr_free(&q->swr);
+}
+
+/* ================================================================ Vorschaubilder
+ *
+ * Filmstreifen der Timeline: nur Schluesselbilder, Software-Dekoder, klein als
+ * BGRA. Die Bilder landen nur im RAM des Aufrufers.
+ */
+VeQuelle *ve_vorschau_oeffnen(const char *pfad_utf8, char *fehler, int fehler_groesse)
+{
+    VeQuellInfo info;
+    VeQuelle *q = ve_quelle_oeffnen(pfad_utf8, -1, &info, fehler, fehler_groesse);
+    if (!q) return NULL;
+    if (!q->vdec) {
+        ve_quelle_schliessen(q);
+        return NULL;
+    }
+    /* Nur Schluesselbilder (bei reinen Einzelbild-Codecs wie PNG/JPEG unnoetig) */
+    if (!(q->vdec->codec_descriptor && (q->vdec->codec_descriptor->props & AV_CODEC_PROP_INTRA_ONLY)))
+        q->vdec->skip_frame = AVDISCARD_NONKEY;
+    if (q->ai >= 0) q->fmt->streams[q->ai]->discard = AVDISCARD_ALL;
+    return q;
+}
+
+int ve_vorschau_bild(VeQuelle *q, double sek, int breite, int hoehe, uint8_t *bgra)
+{
+    AVPacket *p = av_packet_alloc();
+    AVFrame *f = av_frame_alloc();
+    int rc = -1, ende = 0;
+    if (!p || !f) goto raus;
+    ve_suchen(q, sek);
+    avcodec_flush_buffers(q->vdec);
+    for (int runde = 0; runde < 2000; runde++) {
+        int r = avcodec_receive_frame(q->vdec, f);
+        if (r == 0) {
+            /* klassische swscale-API: schreibt direkt in den Zielpuffer */
+            uint8_t *ziel[4] = { bgra, NULL, NULL, NULL };
+            int zeile[4] = { breite * 4, 0, 0, 0 };
+            q->sws = sws_getCachedContext(q->sws, f->width, f->height, (enum AVPixelFormat)f->format,
+                                          breite, hoehe, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+            if (q->sws && sws_scale(q->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, ziel, zeile) > 0)
+                rc = 0;
+            av_frame_unref(f);
+            break;
+        }
+        if (r != AVERROR(EAGAIN) || ende) break;
+        r = av_read_frame(q->fmt, p);
+        if (r < 0) {
+            avcodec_send_packet(q->vdec, NULL);
+            ende = 1;
+            continue;
+        }
+        if (p->stream_index == q->vi)
+            avcodec_send_packet(q->vdec, p);
+        av_packet_unref(p);
+    }
+raus:
+    av_packet_free(&p);
+    av_frame_free(&f);
+    return rc;
 }

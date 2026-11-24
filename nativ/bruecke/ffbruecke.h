@@ -103,4 +103,9 @@ int ve_audio_empfangen(VeQuelle *q, VeTon **ton);
 void ve_audio_zuruecksetzen(VeQuelle *q);
 void ve_ton_frei(VeTon *t);
 
+/* Vorschaubilder (Filmstreifen): Software-Dekoder, nur Schluesselbilder.
+ * bild: Schluesselbild an/vor `sek` als BGRA breite x hoehe (Zeilen ohne Luecke). 0 = ok. */
+VeQuelle *ve_vorschau_oeffnen(const char *pfad_utf8, char *fehler, int fehler_groesse);
+int ve_vorschau_bild(VeQuelle *q, double sek, int breite, int hoehe, uint8_t *bgra);
+
 #endif

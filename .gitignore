@@ -15,5 +15,6 @@ daten/
 # Native Version: Build, eingefrorene Crate-Quellen (Versionen + Pruefsummen
 # stehen in nativ/Cargo.lock) und FFmpeg-Binaerdateien nicht ins Repo
 nativ/target/
+nativ/target-mess/
 nativ/crates/
 nativ/ffmpeg/

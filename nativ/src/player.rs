@@ -1,46 +1,62 @@
-//! Player: spielt eine Datei direkt aus dem Original ab.
+//! Player: spielt eine Folge von Abschnitten ab – die Clips der Timeline oder
+//! eine einzelne Quelle (ein Abschnitt ueber die ganze Datei).
 //!
-//! Faeden je geoeffneter Datei:
-//!  - Leser: liest Pakete (komprimiert) in zwei Schlangen, fuehrt Suchen aus
-//!  - Bild-Dekoder: d3d11va (sonst Software) -> kleiner Bildring im RAM (8 Bilder)
-//!  - Ton-Dekoder: -> 48 kHz float Stereo, Tonring im RAM (max. 2 s)
-//!  - Ton-Ausgabe (ton.rs): WASAPI, stellt die Uhr. Die Tonuhr ist die Master-Uhr,
-//!    die Bildanzeige (UI-Faden) folgt ihr und verwirft notfalls Bilder (gezaehlt).
-//!
-//! Suchen: Jede Suche bekommt eine neue Nummer (`serie`). Alles, was mit einer
-//! alten Nummer unterwegs ist, wird verworfen. Bildgenau: ab dem Schluesselbild
-//! davor dekodieren, Bilder vor dem Ziel verwerfen. Beim Scrubben nur bis zum
-//! ersten Bild (Schluesselbild).
-//!
-//! Harte Regel: nichts wird geschrieben. Pakete, Bilder, Ton nur im RAM.
+//! Je Abschnitt ein Dekodierer (dekoder.rs), aber immer nur zwei zugleich: der
+//! aktuelle und der naechste, der schon auf seinem Anfang steht. So geht es am
+//! Schnitt ohne Haenger weiter. Die Ton-Ausgabe (ton.rs) zieht den Ton ueber die
+//! Abschnittsgrenzen hinweg und stellt die Uhr (Timeline-Zeit). Die Bildanzeige
+//! (UI-Faden) folgt der Uhr und verwirft notfalls Bilder (gezaehlt).
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::ff::{self, Bild, Empfangen, Gelesen, Paket, Quelle, QuellInfo};
+use crate::dekoder::{sperren, Dekodierer, Weck, Zaehler};
+use crate::ff::Bild;
 
-/// Bilder im Ring (inkl. des gerade gezeigten)
-const BILDER_MAX: usize = 8;
-/// Ton im Ring: 2 s
-const TON_MAX: usize = 48_000 * 2 * 2;
-/// Pakete: genug, wenn jede Schlange so viele hat …
-const PAKETE_GENUG: usize = 60;
-/// … oder wenn zusammen so viele Bytes warten
-const PAKET_BYTES_MAX: usize = 200 << 20;
+// ---------------------------------------------------------------- Abschnitte
 
-pub type Weck = Arc<dyn Fn() + Send + Sync>;
+#[derive(Clone)]
+pub struct Segment {
+    pub pfad: PathBuf,
+    /// Dauer der Quelldatei
+    pub quell_dauer: f64,
+    /// Bereich in der Quelle
+    pub ein: f64,
+    pub aus: f64,
+    /// Beginn auf der Timeline
+    pub start: f64,
+    pub drehung: i32,
+    pub standbild: bool,
+}
 
-fn sperren<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+impl Segment {
+    pub fn ende(&self) -> f64 {
+        self.start + self.aus - self.ein
+    }
+    /// Quellzeit zur Timeline-Zeit t (Standbild: immer 0)
+    pub fn quelle(&self, t: f64) -> f64 {
+        if self.standbild {
+            0.0
+        } else {
+            self.ein + (t - self.start).max(0.0)
+        }
+    }
+    /// Timeline-Zeit zur Quellzeit q
+    pub fn timeline(&self, q: f64) -> f64 {
+        if self.standbild {
+            self.start
+        } else {
+            self.start + q - self.ein
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Uhr
 
-/// Wiedergabe-Uhr. Mit Ton stellt die Ton-Ausgabe sie laufend nach
+/// Wiedergabe-Uhr (Timeline-Zeit). Die Ton-Ausgabe stellt sie laufend nach
 /// (Geraeteposition), dazwischen laeuft sie mit der Systemzeit weiter.
 pub struct Uhr {
     pts: f64,
@@ -53,8 +69,8 @@ pub struct Uhr {
 }
 
 impl Uhr {
-    fn neu() -> Uhr {
-        Uhr { pts: 0.0, seit: Instant::now(), laeuft: false, wartet: false, grenze: f64::INFINITY }
+    fn neu(pts: f64) -> Uhr {
+        Uhr { pts, seit: Instant::now(), laeuft: false, wartet: false, grenze: f64::INFINITY }
     }
     pub fn lesen(&self) -> f64 {
         if self.laeuft && !self.wartet {
@@ -69,115 +85,37 @@ impl Uhr {
     }
 }
 
-// ---------------------------------------------------------------- Schlangen
+// ---------------------------------------------------------------- Steuer
 
-enum Eintrag {
-    Paket(Paket, u64),
-    Ende(u64),
-}
-
-#[derive(Default)]
-struct Schlange {
-    v: VecDeque<(Eintrag, usize)>,
-    bytes: usize,
-}
-
-struct PaketSchlange {
-    m: Mutex<Schlange>,
-    cv: Condvar,
-}
-
-impl PaketSchlange {
-    fn neu() -> Self {
-        PaketSchlange { m: Mutex::new(Schlange::default()), cv: Condvar::new() }
-    }
-    fn rein(&self, e: Eintrag, n: usize) {
-        let mut s = sperren(&self.m);
-        s.bytes += n;
-        s.v.push_back((e, n));
-        self.cv.notify_all();
-    }
-    fn leeren(&self) {
-        let mut s = sperren(&self.m);
-        s.v.clear();
-        s.bytes = 0;
-    }
-    fn laenge(&self) -> (usize, usize) {
-        let s = sperren(&self.m);
-        (s.v.len(), s.bytes)
-    }
-}
-
-pub struct RingBild {
-    pub bild: Bild,
-    pub pts: f64,
+/// Gemeinsam mit der Ton-Ausgabe
+pub struct Steuer {
+    pub segmente: Vec<Segment>,
     pub dauer: f64,
-    pub gezeigt: bool,
-}
-
-#[derive(Default)]
-pub struct BildRing {
-    pub v: VecDeque<RingBild>,
-    /// Dekoder hat fuer die aktuelle Serie alle Bilder geliefert
-    pub ende: bool,
-}
-
-#[derive(Default)]
-pub struct TonRing {
-    /// Zeit des ersten Samples in `v`
-    pub pts: f64,
-    pub v: VecDeque<f32>,
-    pub ende: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Suche {
-    serie: u64,
-    ziel: f64,
-    genau: bool,
-}
-
-// ---------------------------------------------------------------- Geteilt
-
-pub struct Geteilt {
-    quelle: Quelle,
-    pub info: QuellInfo,
+    /// Dekodierer je Abschnitt (nur aktueller + naechster)
+    pub dek: Mutex<Vec<Option<Arc<Dekodierer>>>>,
     pub serie: AtomicU64,
     pub stopp: AtomicBool,
-    suche: Mutex<Suche>,
-    /// Neue Suche fuer den Leser
-    leser_auftrag: Mutex<Option<(u64, f64)>>,
-    leser_cv: Condvar,
-    vq: PaketSchlange,
-    aq: PaketSchlange,
-    pub bilder: Mutex<BildRing>,
-    pub bilder_cv: Condvar,
-    pub ton: Mutex<TonRing>,
-    pub ton_cv: Condvar,
     pub uhr: Mutex<Uhr>,
     /// Erstes Bild nach dem Suchen ist zu sehen -> Ton darf starten
     pub start_frei: AtomicBool,
-    /// Ton fuer die aktuelle Serie komplett ausgegeben
-    pub ton_fertig: AtomicBool,
     pub ton_fehler: Mutex<Option<String>>,
     pub weck: Weck,
-    // Statistik
-    pub dekodiert: AtomicU64,
-    pub hw_bilder: AtomicU64,
-    pub sw_bilder: AtomicU64,
-    pub dekodierfehler: AtomicU64,
+    pub z: Arc<Zaehler>,
 }
 
-impl Geteilt {
+impl Steuer {
     pub fn serie(&self) -> u64 {
         self.serie.load(Acquire)
     }
-    fn aufwecken(&self) {
-        self.leser_cv.notify_all();
-        self.vq.cv.notify_all();
-        self.aq.cv.notify_all();
-        self.bilder_cv.notify_all();
-        self.ton_cv.notify_all();
+    /// Abschnitt zur Timeline-Zeit t (hinter dem Ende: der letzte)
+    pub fn segment_bei(&self, t: f64) -> Option<usize> {
+        if self.segmente.is_empty() {
+            return None;
+        }
+        Some(self.segmente.iter().position(|s| t < s.ende() - 1e-9).unwrap_or(self.segmente.len() - 1))
+    }
+    pub fn dek(&self, i: usize) -> Option<Arc<Dekodierer>> {
+        sperren(&self.dek).get(i).cloned().flatten()
     }
 }
 
@@ -190,10 +128,14 @@ pub struct Statistik {
 }
 
 pub struct Player {
-    pub g: Arc<Geteilt>,
-    faeden: Vec<JoinHandle<()>>,
-    /// Zuletzt angezeigtes Bild (pts, dauer)
-    pub angezeigt: Option<(f64, f64)>,
+    /// Messung (nur mit VIDEOEDITOR_MESSEN): letzte Runde, groesste Luecke, Hochladezeit
+    mess: Option<Messung>,
+    pub s: Arc<Steuer>,
+    ausgabe: Option<JoinHandle<()>>,
+    /// Position (Timeline): Suchziel bzw. angezeigtes Bild; beim Abspielen die Uhr
+    kopf: f64,
+    /// Zuletzt angezeigtes Bild: (Timeline-Zeit, Dauer, Abschnitt)
+    pub angezeigt: Option<(f64, f64, usize)>,
     /// Nach Bildschritten passt der Ton nicht mehr zur Position
     verschoben: bool,
     /// Scrubben: Wunschposition, solange die letzte Suche noch laeuft
@@ -202,114 +144,160 @@ pub struct Player {
     pub stat: Statistik,
 }
 
+/// Zeitmessung fuer die Fehlersuche (VIDEOEDITOR_MESSEN), Ausgabe alle 2 s auf stderr
+#[derive(Default)]
+struct Messung {
+    letzte: Option<Instant>,
+    start: Option<Instant>,
+    luecke_max: u64,
+    runden: u64,
+    hoch_us: u64,
+    hoch_max: u64,
+    bilder: u64,
+}
+
+impl Messung {
+    fn runde(&mut self, z: &Zaehler) {
+        let jetzt = Instant::now();
+        if let Some(l) = self.letzte {
+            self.luecke_max = self.luecke_max.max(jetzt.duration_since(l).as_micros() as u64);
+        }
+        self.letzte = Some(jetzt);
+        self.runden += 1;
+        let start = *self.start.get_or_insert(jetzt);
+        if jetzt.duration_since(start).as_secs_f64() >= 2.0 {
+            let n = z.holen_n.swap(0, Relaxed).max(1);
+            eprintln!(
+                "MESSUNG {:.0} Runden/s, Luecke max {:.1} ms | hochladen {:.1} ms (max {:.1}) bei {} Bildern | holen {:.1} ms (max {:.1}) bei {} Bildern",
+                self.runden as f64 / 2.0,
+                self.luecke_max as f64 / 1000.0,
+                self.hoch_us as f64 / self.bilder.max(1) as f64 / 1000.0,
+                self.hoch_max as f64 / 1000.0,
+                self.bilder,
+                z.holen_us.swap(0, Relaxed) as f64 / n as f64 / 1000.0,
+                z.holen_max_us.swap(0, Relaxed) as f64 / 1000.0,
+                n
+            );
+            *self = Messung { letzte: self.letzte, ..Default::default() };
+        }
+    }
+}
+
+/// Dekodierer im Hintergrund beenden (das Warten auf die Faeden blockiert sonst)
+fn wegwerfen(d: Arc<Dekodierer>) {
+    let _ = std::thread::Builder::new().name("aufraeumen".into()).spawn(move || drop(d));
+}
+
 impl Player {
-    /// `hw_stufe`: 2 = D3D12 (Bild bleibt auf der GPU), 1 = D3D11, 0 = Software
-    pub fn oeffnen(pfad: &Path, weck: Weck, hw_stufe: i32) -> Result<Player, String> {
-        // Erst mit GPU-Dekodierung, notfalls ohne
-        let (quelle, info) = match Quelle::oeffnen(pfad, hw_stufe) {
-            Ok(x) => x,
-            Err(_) => Quelle::oeffnen(pfad, 0)?,
-        };
-        let g = Arc::new(Geteilt {
-            quelle,
+    /// Neuer Player, angehalten bei Timeline-Zeit `t`.
+    pub fn neu(segmente: Vec<Segment>, t: f64, weck: Weck) -> Player {
+        let dauer = segmente.last().map_or(0.0, |s| s.ende());
+        let n = segmente.len();
+        let t = t.clamp(0.0, (dauer - 0.001).max(0.0));
+        let s = Arc::new(Steuer {
+            segmente,
+            dauer,
+            dek: Mutex::new(vec![None; n]),
             serie: AtomicU64::new(1),
             stopp: AtomicBool::new(false),
-            suche: Mutex::new(Suche { serie: 1, ziel: 0.0, genau: true }),
-            leser_auftrag: Mutex::new(Some((1, 0.0))),
-            leser_cv: Condvar::new(),
-            vq: PaketSchlange::neu(),
-            aq: PaketSchlange::neu(),
-            bilder: Mutex::new(BildRing::default()),
-            bilder_cv: Condvar::new(),
-            ton: Mutex::new(TonRing::default()),
-            ton_cv: Condvar::new(),
-            uhr: Mutex::new(Uhr::neu()),
-            start_frei: AtomicBool::new(!info.hat_video),
-            ton_fertig: AtomicBool::new(!info.hat_audio),
+            uhr: Mutex::new(Uhr::neu(t)),
+            start_frei: AtomicBool::new(false),
             ton_fehler: Mutex::new(None),
             weck,
-            dekodiert: AtomicU64::new(0),
-            hw_bilder: AtomicU64::new(0),
-            sw_bilder: AtomicU64::new(0),
-            dekodierfehler: AtomicU64::new(0),
-            info,
+            z: Arc::new(Zaehler::default()),
         });
-        let mut faeden = Vec::new();
-        let starten = |name: &str, f: fn(Arc<Geteilt>), g: &Arc<Geteilt>| {
-            let g = g.clone();
-            std::thread::Builder::new().name(name.into()).spawn(move || f(g)).expect("Faden")
-        };
-        faeden.push(starten("leser", leser, &g));
-        if g.info.hat_video {
-            faeden.push(starten("bild", bild_dekoder, &g));
-        }
-        if g.info.hat_audio {
-            faeden.push(starten("ton", ton_dekoder, &g));
-            faeden.push(starten("ausgabe", crate::ton::ausgabe, &g));
-        }
-        Ok(Player {
-            g,
-            faeden,
+        let s2 = s.clone();
+        let ausgabe = std::thread::Builder::new()
+            .name("ausgabe".into())
+            .spawn(move || crate::ton::ausgabe(s2))
+            .ok();
+        let mut p = Player {
+            s,
+            ausgabe,
+            kopf: t,
             angezeigt: None,
             verschoben: false,
             scrub_wunsch: None,
+            mess: std::env::var("VIDEOEDITOR_MESSEN").ok().map(|_| Messung::default()),
             am_ende: false,
             stat: Statistik { gezeigt: 0, verworfen: 0, av_abstand: 0.0 },
-        })
+        };
+        p.pflegen(t);
+        p
     }
 
     pub fn dauer(&self) -> f64 {
-        self.g.info.dauer
+        self.s.dauer
     }
 
     pub fn laeuft(&self) -> bool {
-        sperren(&self.g.uhr).laeuft
+        sperren(&self.s.uhr).laeuft
     }
 
-    /// Aktuelle Position (Uhr bzw. angezeigtes Bild)
+    /// Aktuelle Position (Timeline-Zeit)
     pub fn position(&self) -> f64 {
-        let u = sperren(&self.g.uhr);
-        if !u.laeuft {
-            if let Some((p, _)) = self.angezeigt {
-                return p.max(0.0);
+        let u = sperren(&self.s.uhr);
+        if u.laeuft { u.lesen().min(self.s.dauer) } else { self.kopf }
+    }
+
+    /// Dekodierer fuer den Abschnitt bei t und den naechsten bereithalten, alle
+    /// anderen beenden.
+    fn pflegen(&mut self, t: f64) {
+        let Some(k) = self.s.segment_bei(t) else { return };
+        let mut d = sperren(&self.s.dek);
+        for (i, platz) in d.iter_mut().enumerate() {
+            // k-1 behalten: beim Hin- und Herziehen ueber eine Clipgrenze nicht jedes Mal neu oeffnen
+            if i + 1 == k {
+                continue;
+            }
+            if i == k || i == k + 1 {
+                if platz.is_none() {
+                    let seg = &self.s.segmente[i];
+                    let ziel = if i == k { seg.quelle(t) } else { seg.quelle(seg.start) };
+                    *platz = Some(Arc::new(Dekodierer::neu(
+                        seg.pfad.clone(),
+                        seg.quell_dauer,
+                        ziel,
+                        self.s.weck.clone(),
+                        self.s.z.clone(),
+                    )));
+                }
+            } else if let Some(x) = platz.take() {
+                wegwerfen(x);
             }
         }
-        u.lesen().max(0.0)
     }
 
     pub fn suchen(&mut self, ziel: f64, genau: bool) {
-        let ziel = ziel.clamp(0.0, (self.dauer() - 0.001).max(0.0));
-        let g = &self.g;
-        let serie = g.serie.fetch_add(1, AcqRel) + 1;
-        *sperren(&g.suche) = Suche { serie, ziel, genau };
+        let t = ziel.clamp(0.0, (self.s.dauer - 0.001).max(0.0));
+        self.s.serie.fetch_add(1, AcqRel);
+        self.s.start_frei.store(false, Release);
         {
-            let mut b = sperren(&g.bilder);
-            b.v.clear();
-            b.ende = false;
-        }
-        {
-            let mut t = sperren(&g.ton);
-            t.v.clear();
-            t.ende = false;
-            t.pts = ziel;
-        }
-        g.start_frei.store(!g.info.hat_video, Release);
-        g.ton_fertig.store(!g.info.hat_audio, Release);
-        {
-            let mut u = sperren(&g.uhr);
-            u.stellen(ziel);
-            u.wartet = g.info.hat_audio;
+            let mut u = sperren(&self.s.uhr);
+            u.stellen(t);
+            u.wartet = true;
             u.grenze = f64::INFINITY;
         }
-        *sperren(&g.leser_auftrag) = Some((serie, ziel));
-        g.aufwecken();
+        self.pflegen(t);
+        if let Some(k) = self.s.segment_bei(t) {
+            if let Some(d) = self.s.dek(k) {
+                d.suchen(self.s.segmente[k].quelle(t), genau);
+            }
+            // Der naechste Abschnitt steht wieder auf seinem Anfang
+            if let (Some(d), Some(n)) = (self.s.dek(k + 1), self.s.segmente.get(k + 1)) {
+                if d.ziel() != (n.quelle(n.start), true) || self.angezeigt.is_some_and(|a| a.2 > k) {
+                    d.suchen(n.quelle(n.start), true);
+                }
+            }
+        }
+        self.kopf = t;
         self.verschoben = false;
         self.am_ende = false;
     }
 
     /// Beim Ziehen am Regler: nur Schluesselbilder, hoechstens eine Suche zugleich.
     pub fn scrubben(&mut self, ziel: f64) {
-        if self.g.start_frei.load(Acquire) || !self.g.info.hat_video {
+        if self.s.start_frei.load(Acquire) {
             self.suchen(ziel, false);
         } else {
             self.scrub_wunsch = Some(ziel);
@@ -317,35 +305,31 @@ impl Player {
     }
 
     pub fn abspielen(&mut self) {
-        if self.g.info.hat_video && self.g.info.dauer <= 0.05 {
-            return; // Standbild
+        if self.s.dauer <= 0.05 {
+            return; // Standbild als Quelle
         }
         if self.am_ende {
             self.suchen(0.0, true);
         } else if self.verschoben {
-            let p = self.angezeigt.map_or(0.0, |a| a.0);
+            let p = self.kopf;
             self.suchen(p, true);
         }
-        let mut u = sperren(&self.g.uhr);
+        let mut u = sperren(&self.s.uhr);
         if !u.laeuft {
-            let p = if self.g.info.hat_video { self.angezeigt.map_or(u.lesen(), |a| a.0) } else { u.lesen() };
-            u.stellen(p.max(0.0));
-            u.wartet = self.g.info.hat_audio && !self.g.ton_fertig.load(Acquire);
+            u.stellen(self.kopf);
+            u.wartet = true;
             u.laeuft = true;
         }
-        drop(u);
-        self.g.ton_cv.notify_all();
     }
 
     pub fn pause(&mut self) {
-        let mut u = sperren(&self.g.uhr);
+        let mut u = sperren(&self.s.uhr);
         if u.laeuft {
-            let p = u.lesen();
+            let p = u.lesen().min(self.s.dauer);
             u.stellen(p);
             u.laeuft = false;
+            self.kopf = p;
         }
-        drop(u);
-        self.g.ton_cv.notify_all();
     }
 
     pub fn umschalten(&mut self) {
@@ -356,355 +340,153 @@ impl Player {
         }
     }
 
+    fn bild_dauer(&self) -> f64 {
+        self.angezeigt.map_or(1.0 / 30.0, |a| a.1)
+    }
+
     /// Ein Bild vor (nur angehalten)
     pub fn schritt_vor(&mut self) {
         self.pause();
-        let mut b = sperren(&self.g.bilder);
-        if b.v.len() >= 2 && b.v[0].gezeigt {
-            b.v.pop_front();
-            self.verschoben = true;
-            self.g.bilder_cv.notify_all();
+        let Some(k) = self.s.segment_bei(self.kopf) else { return };
+        let seg = &self.s.segmente[k];
+        if !seg.standbild {
+            if let Some(d) = self.s.dek(k) {
+                let mut b = sperren(&d.g.bilder);
+                if b.v.len() >= 2 && b.v[0].gezeigt && b.v[1].pts < seg.aus - 1e-6 {
+                    b.v.pop_front();
+                    self.verschoben = true;
+                    d.g.bilder_cv.notify_all();
+                    return;
+                }
+                if b.v.len() < 2 && !b.ende && self.kopf + self.bild_dauer() < seg.ende() {
+                    return; // naechstes Bild ist noch nicht dekodiert
+                }
+            }
+        }
+        // Am Ende des Abschnitts: weiter im naechsten
+        let ziel = if seg.standbild { self.kopf + self.bild_dauer() } else { seg.ende() };
+        if ziel < self.s.dauer - 1e-6 {
+            self.suchen(ziel, true);
         }
     }
 
     /// Ein Bild zurueck: bildgenau auf das vorige Bild suchen
     pub fn schritt_zurueck(&mut self) {
         self.pause();
-        if let Some((p, d)) = self.angezeigt {
-            if p > 0.0005 {
-                self.suchen((p - d * 0.5).max(0.0), true);
-            }
+        let p = self.angezeigt.map_or(self.kopf, |a| a.0.max(self.s.segmente[a.2].start));
+        if p > 0.0005 {
+            self.suchen((p - self.bild_dauer() * 0.5).max(0.0), true);
         }
     }
 
-    /// Vor jedem Bild (UI-Faden): faelliges Bild bestimmen. `hochladen` bekommt
-    /// das Bild, wenn ein neues angezeigt werden soll. `toleranz` = halbes
-    /// Bildschirm-Intervall. Liefert true, wenn laufend neu gezeichnet werden muss.
-    pub fn bild_waehlen(&mut self, toleranz: f64, hochladen: impl FnOnce(&Bild)) -> bool {
-        let g = self.g.clone();
+    /// Vor jedem Bild (UI-Faden): faelliges Bild bestimmen. `hochladen` bekommt das
+    /// Bild und seine Drehung, wenn ein neues angezeigt werden soll. `toleranz` =
+    /// halbes Bildschirm-Intervall. Liefert true, wenn laufend gezeichnet werden muss.
+    pub fn bild_waehlen(&mut self, toleranz: f64, hochladen: impl FnOnce(&Bild, i32)) -> bool {
+        let s = self.s.clone();
+        if let Some(m) = &mut self.mess {
+            m.runde(&s.z);
+        }
         let (laeuft, t) = {
-            let u = sperren(&g.uhr);
+            let u = sperren(&s.uhr);
             (u.laeuft && !u.wartet, u.lesen())
         };
+        let t = if laeuft { t.min(s.dauer) } else { self.kopf };
+        if laeuft {
+            self.kopf = t;
+        }
+        self.pflegen(t);
+        let Some(k) = s.segment_bei(t) else { return false };
+        let seg = &s.segmente[k];
+        let q = seg.quelle(t);
+
         let mut neu = None;
-        let mut ende_erreicht = false;
-        {
-            let mut b = sperren(&g.bilder);
-            if laeuft {
-                while b.v.len() >= 2 && b.v[1].pts <= t + toleranz {
+        if let Some(d) = s.dek(k) {
+            let mut b = sperren(&d.g.bilder);
+            if laeuft && !seg.standbild {
+                while b.v.len() >= 2 && b.v[1].pts <= q + toleranz && b.v[1].pts < seg.aus {
                     if let Some(alt) = b.v.pop_front() {
                         if !alt.gezeigt {
                             self.stat.verworfen += 1;
+                            if cfg!(debug_assertions) {
+                                eprintln!("VERWORFEN t={t:.3} Clip {k} q={q:.3} Bild {:.3}", alt.pts);
+                            }
                         }
                     }
-                    g.bilder_cv.notify_all();
+                    d.g.bilder_cv.notify_all();
                 }
             }
             if let Some(f) = b.v.front_mut() {
-                if !f.gezeigt && (!laeuft || f.pts <= t + toleranz) {
-                    hochladen(&f.bild);
+                let neues = self.angezeigt.is_none_or(|a| a.2 != k);
+                if (!f.gezeigt || neues) && (!laeuft || seg.standbild || f.pts <= q + toleranz) {
+                    let t0 = Instant::now();
+                    hochladen(&f.bild, seg.drehung);
+                    if let Some(m) = &mut self.mess {
+                        let us = t0.elapsed().as_micros() as u64;
+                        m.hoch_us += us;
+                        m.hoch_max = m.hoch_max.max(us);
+                        m.bilder += 1;
+                    }
                     f.gezeigt = true;
                     self.stat.gezeigt += 1;
-                    self.stat.av_abstand = if laeuft { f.pts - t } else { 0.0 };
-                    neu = Some((f.pts, f.dauer));
+                    let zeit = if seg.standbild { t } else { seg.timeline(f.pts) };
+                    self.stat.av_abstand = if laeuft { zeit - t } else { 0.0 };
+                    neu = Some((zeit, f.dauer));
                 }
             }
-            if laeuft && b.ende && b.v.len() <= 1 {
-                let letzt = b.v.front().map_or(0.0, |f| f.pts + f.dauer);
-                ende_erreicht = t >= letzt - toleranz;
+            drop(b);
+            // Ohne Bild (nur Ton, Fehler): Ton darf trotzdem starten
+            if !s.start_frei.load(Acquire) && (d.g.fehler.get().is_some() || d.g.info().is_some_and(|i| !i.hat_video)) {
+                s.start_frei.store(true, Release);
             }
         }
-        if let Some(a) = neu {
-            self.angezeigt = Some(a);
-            if !g.start_frei.swap(true, AcqRel) {
-                g.ton_cv.notify_all();
+        if let Some((zeit, dauer)) = neu {
+            self.angezeigt = Some((zeit, dauer, k));
+            if !laeuft && self.verschoben && !seg.standbild {
+                self.kopf = zeit; // nach einem Bildschritt
+            }
+            if !s.start_frei.swap(true, AcqRel) {
                 if let Some(w) = self.scrub_wunsch.take() {
                     self.suchen(w, false);
                 }
             }
         }
-        if !g.info.hat_video && laeuft && g.ton_fertig.load(Acquire) {
-            ende_erreicht = true;
-        }
-        if ende_erreicht && g.ton_fertig.load(Acquire) {
+        if laeuft && t >= s.dauer - toleranz.max(0.002) {
             self.pause();
+            self.kopf = s.dauer;
             self.am_ende = true;
         }
         self.laeuft() || self.scrub_wunsch.is_some()
     }
 
-    pub fn puffer(&self) -> (usize, usize, usize, f64) {
-        let (vp, vb) = self.g.vq.laenge();
-        let (ap, ab) = self.g.aq.laenge();
-        let bilder = sperren(&self.g.bilder).v.len();
-        let ton = sperren(&self.g.ton).v.len() as f64 / 96_000.0;
-        (vp + ap, vb + ab, bilder, ton)
+    /// Der Dekodierer des aktuellen Abschnitts (fuer Statistik/Puffer)
+    pub fn aktueller(&self) -> Option<Arc<Dekodierer>> {
+        self.s.segment_bei(self.position()).and_then(|k| self.s.dek(k))
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.g.stopp.store(true, Release);
-        self.g.aufwecken();
-        for f in self.faeden.drain(..) {
-            let _ = f.join();
+        self.s.stopp.store(true, Release);
+        if let Some(a) = self.ausgabe.take() {
+            let _ = a.join();
         }
-    }
-}
-
-// ---------------------------------------------------------------- Faeden
-
-fn leser(g: Arc<Geteilt>) {
-    let mut serie = 0u64;
-    let mut ende = false;
-    while !g.stopp.load(Acquire) {
-        if let Some((s, ziel)) = sperren(&g.leser_auftrag).take() {
-            g.vq.leeren();
-            g.aq.leeren();
-            g.quelle.suchen(ziel);
-            serie = s;
-            ende = false;
-        }
-        let voll = {
-            let (vn, vb) = g.vq.laenge();
-            let (an, ab) = g.aq.laenge();
-            vb + ab > PAKET_BYTES_MAX
-                || ((!g.info.hat_video || vn >= PAKETE_GENUG) && (!g.info.hat_audio || an >= PAKETE_GENUG))
-        };
-        if ende || voll {
-            let a = sperren(&g.leser_auftrag);
-            if a.is_none() && !g.stopp.load(Acquire) {
-                let _ = g.leser_cv.wait_timeout(a, Duration::from_millis(50));
-            }
-            continue;
-        }
-        match g.quelle.lesen() {
-            Gelesen::Paket { paket, ton, groesse } => {
-                if ton { &g.aq } else { &g.vq }.rein(Eintrag::Paket(paket, serie), groesse);
-            }
-            Gelesen::Ende | Gelesen::Fehler => {
-                g.vq.rein(Eintrag::Ende(serie), 0);
-                g.aq.rein(Eintrag::Ende(serie), 0);
-                ende = true;
+        for d in sperren(&self.s.dek).iter_mut() {
+            if let Some(x) = d.take() {
+                wegwerfen(x);
             }
         }
-    }
-}
-
-/// Naechster Eintrag einer Schlange (wartet). None = Stopp.
-fn holen(g: &Geteilt, q: &PaketSchlange) -> Option<Eintrag> {
-    let mut s = sperren(&q.m);
-    loop {
-        if g.stopp.load(Acquire) {
-            return None;
-        }
-        if let Some((e, n)) = s.v.pop_front() {
-            s.bytes -= n;
-            drop(s);
-            g.leser_cv.notify_all();
-            return Some(e);
-        }
-        s = q.cv.wait_timeout(s, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
-    }
-}
-
-/// Gemeinsamer Ablauf beider Dekoder: Serien verfolgen, Pakete senden, Ausgabe abholen.
-struct Dekoderlauf {
-    serie: u64,
-    suche: Suche,
-}
-
-impl Dekoderlauf {
-    /// Gehoert der Eintrag zur aktuellen Suche? Bei neuer Serie: Dekoder leeren.
-    fn pruefen(&mut self, g: &Geteilt, serie: u64, zuruecksetzen: impl FnOnce()) -> bool {
-        if serie < g.serie() {
-            return false; // veraltet
-        }
-        if serie != self.serie {
-            zuruecksetzen();
-            self.serie = serie;
-            self.suche = *sperren(&g.suche);
-        }
-        // Inzwischen schon wieder gesucht: Eintrag ist veraltet
-        self.suche.serie == serie
-    }
-}
-
-fn bild_dekoder(g: Arc<Geteilt>) {
-    let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };
-    let mut letzte_pts = 0.0;
-    while let Some(e) = holen(&g, &g.vq) {
-        let (paket, serie) = match e {
-            Eintrag::Paket(p, s) => (Some(p), s),
-            Eintrag::Ende(s) => (None, s),
-        };
-        if !lauf.pruefen(&g, serie, || g.quelle.video_zuruecksetzen()) {
-            continue;
-        }
-        loop {
-            let gesendet = g.quelle.video_senden(paket.as_ref());
-            // Alle fertigen Bilder abholen
-            loop {
-                let bis = lauf.suche.genau.then_some(lauf.suche.ziel);
-                match g.quelle.video_empfangen(bis) {
-                    Empfangen::Weg => continue,
-                    Empfangen::Da(b) => {
-                        g.dekodiert.fetch_add(1, Relaxed);
-                        if b.hw != 0 { &g.hw_bilder } else { &g.sw_bilder }.fetch_add(1, Relaxed);
-                        let pts = if b.pts > ff::KEINE_ZEIT { b.pts } else { letzte_pts };
-                        let dauer = if b.dauer > 0.0 { b.dauer } else { g.info.bild_dauer };
-                        letzte_pts = pts + dauer;
-                        // Bildgenau: Bilder, die vor dem Ziel enden, verwerfen
-                        if lauf.suche.genau && pts + dauer <= lauf.suche.ziel + 1e-4 {
-                            continue;
-                        }
-                        if !bild_ablegen(&g, lauf.serie, RingBild { bild: b, pts, dauer, gezeigt: false }) {
-                            break;
-                        }
-                    }
-                    Empfangen::Mehr => break,
-                    Empfangen::Ende => {
-                        let mut r = sperren(&g.bilder);
-                        if g.serie() == lauf.serie {
-                            r.ende = true;
-                        }
-                        drop(r);
-                        (g.weck)();
-                        break;
-                    }
-                    Empfangen::Fehler(rc) => {
-                        if cfg!(debug_assertions) {
-                            eprintln!("Bild empfangen: Fehler {rc}");
-                        }
-                        g.dekodierfehler.fetch_add(1, Relaxed);
-                        break;
-                    }
-                }
-                if g.stopp.load(Acquire) {
-                    return;
-                }
-            }
-            if g.serie() != lauf.serie {
-                break; // inzwischen gesucht
-            }
-            match gesendet {
-                Ok(false) => continue, // Dekoder war voll, Paket nochmal senden
-                Err(rc) => {
-                    if cfg!(debug_assertions) {
-                        eprintln!("Bild senden: Fehler {rc}");
-                    }
-                    g.dekodierfehler.fetch_add(1, Relaxed);
-                    break;
-                }
-                Ok(true) => break,
-            }
-        }
-    }
-}
-
-/// Bild in den Ring (wartet, solange er voll ist). false = veraltet/Stopp.
-fn bild_ablegen(g: &Geteilt, serie: u64, b: RingBild) -> bool {
-    let mut r = sperren(&g.bilder);
-    loop {
-        if g.stopp.load(Acquire) || g.serie() != serie {
-            return false;
-        }
-        if r.v.len() < BILDER_MAX {
-            let war_leer = r.v.iter().all(|f| f.gezeigt);
-            r.v.push_back(b);
-            drop(r);
-            if war_leer {
-                (g.weck)();
-            }
-            return true;
-        }
-        r = g.bilder_cv.wait_timeout(r, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
-    }
-}
-
-fn ton_dekoder(g: Arc<Geteilt>) {
-    let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };
-    while let Some(e) = holen(&g, &g.aq) {
-        let (paket, serie) = match e {
-            Eintrag::Paket(p, s) => (Some(p), s),
-            Eintrag::Ende(s) => (None, s),
-        };
-        if !lauf.pruefen(&g, serie, || g.quelle.audio_zuruecksetzen()) {
-            continue;
-        }
-        loop {
-            let gesendet = g.quelle.audio_senden(paket.as_ref());
-            loop {
-                match g.quelle.audio_empfangen() {
-                    Empfangen::Da(t) => {
-                        if !ton_ablegen(&g, lauf.serie, lauf.suche.ziel, t) {
-                            break;
-                        }
-                    }
-                    Empfangen::Mehr => break,
-                    Empfangen::Ende => {
-                        let mut r = sperren(&g.ton);
-                        if g.serie() == lauf.serie {
-                            r.ende = true;
-                        }
-                        drop(r);
-                        g.ton_cv.notify_all();
-                        break;
-                    }
-                    Empfangen::Fehler(_) | Empfangen::Weg => break,
-                }
-                if g.stopp.load(Acquire) {
-                    return;
-                }
-            }
-            if g.serie() != lauf.serie {
-                break;
-            }
-            match gesendet {
-                Ok(false) => continue,
-                _ => break,
-            }
-        }
-    }
-}
-
-/// Ton in den Ring; Samples vor dem Suchziel fallen weg.
-fn ton_ablegen(g: &Geteilt, serie: u64, ziel: f64, t: ff::Ton) -> bool {
-    let mut daten = &t.daten[..];
-    let mut pts = t.pts;
-    if pts > ff::KEINE_ZEIT && pts < ziel {
-        let weg = (((ziel - pts) * 48_000.0).round() as usize * 2).min(daten.len());
-        daten = &daten[weg..];
-        pts = ziel;
-    }
-    if daten.is_empty() {
-        return true;
-    }
-    let mut r = sperren(&g.ton);
-    loop {
-        if g.stopp.load(Acquire) || g.serie() != serie {
-            return false;
-        }
-        if r.v.len() < TON_MAX {
-            if r.v.is_empty() && pts > ff::KEINE_ZEIT {
-                r.pts = pts;
-            }
-            r.v.extend(daten.iter().copied());
-            drop(r);
-            g.ton_cv.notify_all();
-            return true;
-        }
-        r = g.ton_cv.wait_timeout(r, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn uhr_steht_laeuft_und_haelt_an_der_grenze() {
-        let mut u = Uhr::neu();
+        let mut u = Uhr::neu(0.0);
         u.stellen(5.0);
         assert_eq!(u.lesen(), 5.0); // angehalten
         u.laeuft = true;
@@ -717,5 +499,41 @@ mod tests {
         assert!((u.lesen() - 5.01).abs() < 1e-9); // nicht ueber den geschriebenen Ton hinaus
         u.grenze = f64::INFINITY;
         assert!(u.lesen() > 5.02);
+    }
+
+    #[test]
+    fn abschnitte_zeiten() {
+        let seg = |start: f64, ein: f64, aus: f64, standbild: bool| Segment {
+            pfad: PathBuf::new(),
+            quell_dauer: 20.0,
+            ein,
+            aus,
+            start,
+            drehung: 0,
+            standbild,
+        };
+        let a = seg(0.0, 2.0, 7.0, false);
+        assert_eq!(a.ende(), 5.0);
+        assert_eq!(a.quelle(1.0), 3.0);
+        assert_eq!(a.timeline(3.0), 1.0);
+        let b = seg(5.0, 0.0, 5.0, true);
+        assert_eq!(b.quelle(7.0), 0.0);
+        assert_eq!(b.timeline(0.0), 5.0);
+        let s = Steuer {
+            segmente: vec![a, b],
+            dauer: 10.0,
+            dek: Mutex::new(vec![None, None]),
+            serie: AtomicU64::new(1),
+            stopp: AtomicBool::new(false),
+            uhr: Mutex::new(Uhr::neu(0.0)),
+            start_frei: AtomicBool::new(false),
+            ton_fehler: Mutex::new(None),
+            weck: Arc::new(|| {}),
+            z: Arc::new(Zaehler::default()),
+        };
+        assert_eq!(s.segment_bei(0.0), Some(0));
+        assert_eq!(s.segment_bei(4.999), Some(0));
+        assert_eq!(s.segment_bei(5.0), Some(1));
+        assert_eq!(s.segment_bei(99.0), Some(1));
     }
 }

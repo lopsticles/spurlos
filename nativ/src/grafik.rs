@@ -161,6 +161,8 @@ struct Format {
 pub struct Grafik {
     _d3d: ID3D11Device,
     video: RefCell<Option<crate::video::VideoAnzeige>>,
+    /// Filmstreifen-Bilder auf der GPU (nur Speicher, keine Datei)
+    bitmaps: RefCell<HashMap<(u32, usize), ID2D1Bitmap1>>,
     bildrate: f64,
     swap: IDXGISwapChain1,
     ctx: ID2D1DeviceContext,
@@ -218,6 +220,7 @@ impl Grafik {
             let mut g = Grafik {
                 video: RefCell::new(crate::video::VideoAnzeige::neu(&d3d).map_err(|e| eprintln!("VideoEditor: Videoanzeige: {e}")).ok()),
                 bildrate: bildschirm_hz(),
+                bitmaps: RefCell::new(HashMap::new()),
                 _d3d: d3d,
                 swap,
                 ctx,
@@ -443,6 +446,36 @@ impl Grafik {
 
     pub fn video_verfuegbar(&self) -> bool {
         self.video.borrow().is_some()
+    }
+
+    /// BGRA-Bild aus dem RAM zeichnen (Filmstreifen). Die GPU-Kopie wird unter
+    /// `schluessel` gemerkt; `vergessen` gibt sie wieder frei.
+    pub fn bgra_zeichnen(&self, schluessel: (u32, usize), breite: u32, hoehe: u32, daten: &[u8], ziel: R) {
+        let mut cache = self.bitmaps.borrow_mut();
+        if !cache.contains_key(&schluessel) {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let groesse = D2D_SIZE_U { width: breite, height: hoehe };
+            match unsafe { self.ctx.CreateBitmap(groesse, Some(daten.as_ptr() as *const _), breite * 4, &props) } {
+                Ok(b) => {
+                    cache.insert(schluessel, b);
+                }
+                Err(_) => return,
+            }
+        }
+        unsafe {
+            self.ctx.DrawBitmap(&cache[&schluessel], Some(&ziel.d2d()), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+    }
+
+    /// Gemerkte Bilder eines Mediums freigeben
+    pub fn bgra_vergessen(&self, id: u32) {
+        self.bitmaps.borrow_mut().retain(|k, _| k.0 != id);
     }
 
     /// Bildwiederholrate des Bildschirms (Hz)

@@ -13,7 +13,11 @@ mod ff;
 mod grafik;
 mod haertung;
 mod medien;
+mod dekoder;
+mod filmstreifen;
 mod pfade;
+mod projekt;
+mod zeitleiste;
 mod player;
 mod ton;
 mod video;
@@ -196,7 +200,10 @@ extern "system" fn fensterproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_MOUSELEAVE => {
                 ereignis(hwnd, |z| {
                     z.maus_verfolgt = false;
-                    z.eingabe.maus = (-1.0, -1.0);
+                    // Beim Ziehen (Maus gefangen) bleibt die letzte Position gueltig
+                    if !z.eingabe.links_unten {
+                        z.eingabe.maus = (-1.0, -1.0);
+                    }
                 });
                 LRESULT(0)
             }
@@ -250,6 +257,8 @@ extern "system" fn fensterproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     VK_SPACE => Some(Taste::Leer),
                     VK_LEFT => Some(Taste::Links),
                     VK_RIGHT => Some(Taste::Rechts),
+                    VK_ADD | VK_OEM_PLUS => Some(Taste::Plus),
+                    VK_SUBTRACT | VK_OEM_MINUS => Some(Taste::Minus),
                     _ if (0x41..=0x5a).contains(&vk) => Some(Taste::Buchstabe(vk as u8 as char)),
                     _ => None,
                 };
@@ -376,6 +385,10 @@ fn test_haken(app: &mut App) {
         // Gewaehlte Datei sofort abspielen, am Ende Statistik auf stderr
         if std::env::var("VIDEOEDITOR_TESTABSPIELEN").is_ok() {
             app.test_abspielen = true;
+        }
+        // Alle importierten Medien an die Timeline haengen und die Timeline zeigen
+        if std::env::var("VIDEOEDITOR_TESTTIMELINE").is_ok() {
+            app.test_timeline = true;
         }
         if let Ok(ordner) = std::env::var("VIDEOEDITOR_TESTDATEIWAHL") {
             app.dateiwahl_oeffnen_in(PathBuf::from(ordner));

@@ -37,6 +37,13 @@ pub mod sym {
     pub const BILD_ZURUECK: &str = "\u{E892}";
     pub const BILD_VOR: &str = "\u{E893}";
     pub const INFO: &str = "\u{E946}";
+    pub const RUECKGAENGIG: &str = "\u{E7A7}";
+    pub const WIEDERHOLEN: &str = "\u{E7A6}";
+    pub const SCHNEIDEN: &str = "\u{E8C6}";
+    pub const LOESCHEN: &str = "\u{E74D}";
+    pub const ZOOM_AUS: &str = "\u{E71F}";
+    pub const ZOOM_EIN: &str = "\u{E8A3}";
+    pub const ANPASSEN: &str = "\u{E9A6}";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +61,8 @@ pub enum Taste {
     Leer,
     Links,
     Rechts,
+    Plus,
+    Minus,
     Buchstabe(char),
 }
 

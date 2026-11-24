@@ -35,6 +35,18 @@ fn main() {
         objekte += &format!(" \"{}\"", obj.display());
     }
     skript += &format!("lib /nologo /OUT:\"{}\"{} || exit /b 1\r\n", bib.display(), objekte);
+    // Versionsinformationen + Manifest (ressourcen/), wie jedes normale Programm
+    let res_dir = wurzel.join("ressourcen");
+    let res = aus.join("videoeditor.res");
+    skript += &format!(
+        "rc /nologo /I\"{}\" /fo\"{}\" \"{}\" || exit /b 1\r\n",
+        res_dir.display(),
+        res.display(),
+        res_dir.join("videoeditor.rc").display()
+    );
+    println!("cargo:rerun-if-changed=ressourcen/videoeditor.rc");
+    println!("cargo:rerun-if-changed=ressourcen/videoeditor.manifest");
+    println!("cargo:rustc-link-arg-bins={}", res.display());
     let bat = aus.join("bruecke_bauen.bat");
     std::fs::write(&bat, skript).unwrap();
     let status = Command::new("cmd")
