@@ -40,11 +40,16 @@ Im Release-Build ist das ausgebaut.
 - WebView2 startet mit totem Proxy (`127.0.0.1:9`) und `--host-resolver-rules=MAP * ~NOTFOUND`
   – alles, was über den Chromium-Netzstapel läuft, kommt nicht raus.
 - ffmpeg/ffprobe nur mit `-protocol_whitelist file`.
-- **Rest:** Der WebView2-Browserprozess baut trotzdem gelegentlich eine HTTPS-Verbindung zu
-  Microsoft 365 (52.97/52.98.x.x) über die Windows-Netzwerkschicht auf (vermutlich
-  Konto-/SSO-Abfrage). Das lässt sich nur per Firewall sperren. Auf diesem PC ist Norton 360
-  die aktive Firewall → dort `webview2\msedgewebview2.exe` (und die übrigen Programmdateien)
-  sperren. `werkzeuge\haerten.ps1` setzt die Windows-Firewall-Regeln, die ohne Fremd-Firewall greifen.
+- Konto-Anbindung abgeschaltet: Der WebView2-Browserprozess fragte über den Windows-
+  Kontomanager (WAM → WinHTTP, also am Proxy vorbei) Kontodaten bei Microsoft 365 ab
+  (`substrate.office.com`, 52.97/52.98.x.x). Abgeschaltet über `--disable-features=
+  msEdgeOSAccountInfoSubstrate,msImplicitSignin,msOneAuthWAM,…` (siehe `haertung.rs`).
+  Ergebnis 2026-11-24: 10 von 10 Starts ohne Verbindung (vorher etwa jeder zweite).
+- Weil der WebView2-Stand fest im Programmordner liegt, gilt das auf jedem PC gleich –
+  keine Firewall-Einstellung nötig. Eine Firewall-Regel (`werkzeuge\haerten.ps1` bzw. in
+  einer Fremd-Firewall wie Norton) bleibt als zweite Schicht sinnvoll.
+- **Wichtig beim Aktualisieren des WebView2-Stands:** Feature-Namen können sich ändern →
+  danach die Netzprüfung wiederholen.
 
 ## Tasten
 

@@ -43,7 +43,16 @@ pub fn prozess_abdichten() {
 /// Werte (msWebOOUI, msPdfOOUI, msSmartScreenProtection) hier mit drin.
 pub const WEBVIEW_ARGS: &str = concat!(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,AutofillServerCommunication,",
-    "MediaRouter,OptimizationHints,Translate,SpareRendererForSitePerProcess ",
+    "MediaRouter,OptimizationHints,Translate,SpareRendererForSitePerProcess,",
+    // Konto-Anbindung an Windows abschalten. Der Browserprozess fragt sonst ueber den
+    // Windows-Kontomanager (WAM, WinHTTP – also am Proxy oder der DNS-Sperre vorbei) Kontodaten
+    // bei Microsoft 365 ab (substrate.office.com, 52.97/52.98.x.x).
+    "msEdgeOSAccountInfoSubstrate,msEdgeOSAccountInfoManagerCache,msPrimaryOSAccountInfoCache,",
+    "msImplicitSignin,msImplicitSignInNetworkRetry,msM365LinksImplicitSignin,msOneAuthWAM,",
+    "msForceOneAuthWAM,msEnableProfileMSAAccountSSO,msEnableProfileAADAccountSSO,",
+    "msSingleSignOnOSForPrimaryAccountIsShared,msSeamlessWebToBrowserSignIn,",
+    "msEnableWebToBrowserSignIn,msEnableAADWebToBrowserSignIn,msQuickAuthToBrowserSignIn,",
+    "msSendSSODiagnostics,msAADSSOBrowserHint,msMSASSOBrowserHint,msSSOBrowserHintPhase2 ",
     "--disk-cache-size=1 ",
     "--media-cache-size=1 ",
     "--disable-background-networking ",
