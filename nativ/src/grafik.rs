@@ -160,6 +160,8 @@ struct Format {
 
 pub struct Grafik {
     _d3d: ID3D11Device,
+    video: RefCell<Option<crate::video::VideoAnzeige>>,
+    bildrate: f64,
     swap: IDXGISwapChain1,
     ctx: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
@@ -214,6 +216,8 @@ impl Grafik {
             let pinsel = ctx.CreateSolidColorBrush(&Farbe::hex(0xffffff).d2d(), None)?;
 
             let mut g = Grafik {
+                video: RefCell::new(crate::video::VideoAnzeige::neu(&d3d).map_err(|e| eprintln!("VideoEditor: Videoanzeige: {e}")).ok()),
+                bildrate: bildschirm_hz(),
                 _d3d: d3d,
                 swap,
                 ctx,
@@ -398,5 +402,66 @@ impl Grafik {
     pub fn dpi(&self) -> f32 {
         self.dpi
     }
+
+    // ------------------------------------------------------------ Video
+
+    /// Neues Videobild hochladen (vor `beginnen` aufrufen).
+    /// false = das Bild liess sich nicht anzeigen
+    pub fn video_hochladen(&self, b: &crate::ff::Bild, drehung: i32) -> bool {
+        match self.video.borrow_mut().as_mut() {
+            Some(v) => match v.hochladen(&self.ctx, b, drehung) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("VideoEditor: Bild anzeigen: {e}");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Letztes Videobild in `r` zeichnen. false = keins da.
+    pub fn video_zeichnen(&self, r: R) -> bool {
+        match self.video.borrow().as_ref() {
+            Some(v) if v.hat_bild => {
+                v.zeichnen(&self.ctx, r.d2d());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn video_verhaeltnis(&self) -> Option<f32> {
+        self.video.borrow().as_ref().and_then(|v| v.verhaeltnis())
+    }
+
+    pub fn video_leeren(&self) {
+        if let Some(v) = self.video.borrow_mut().as_mut() {
+            v.hat_bild = false;
+        }
+    }
+
+    pub fn video_verfuegbar(&self) -> bool {
+        self.video.borrow().is_some()
+    }
+
+    /// Bildwiederholrate des Bildschirms (Hz)
+    pub fn bildrate(&self) -> f64 {
+        self.bildrate
+    }
+}
+
+fn bildschirm_hz() -> f64 {
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    let mut t = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    unsafe {
+        if DwmGetCompositionTimingInfo(HWND::default(), &mut t).is_ok() && t.rateRefresh.uiDenominator > 0 {
+            let hz = t.rateRefresh.uiNumerator as f64 / t.rateRefresh.uiDenominator as f64;
+            if hz > 20.0 {
+                return hz;
+            }
+        }
+    }
+    60.0
 }
 

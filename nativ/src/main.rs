@@ -14,6 +14,9 @@ mod grafik;
 mod haertung;
 mod medien;
 mod pfade;
+mod player;
+mod ton;
+mod video;
 mod ui;
 
 use std::cell::RefCell;
@@ -84,7 +87,14 @@ impl Fenster {
         let g = self.grafik.as_ref().unwrap();
         if g.bereit() {
             self.app.zeichnen(g, &self.eingabe, r);
-            if g.zeigen().is_err() {
+            let weiter = g.zeigen().is_ok();
+            if weiter && self.app.braucht_bilder() {
+                // Wiedergabe: naechstes Bild anfordern (Present wartet auf den Bildschirmtakt)
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            if !weiter {
                 // Geraet verloren (z. B. Treiber-Neustart): beim naechsten Bild neu anlegen.
                 self.grafik = None;
                 unsafe {
@@ -237,6 +247,9 @@ extern "system" fn fensterproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     VK_HOME => Some(Taste::Pos1),
                     VK_END => Some(Taste::Ende),
                     VK_DELETE => Some(Taste::Entf),
+                    VK_SPACE => Some(Taste::Leer),
+                    VK_LEFT => Some(Taste::Links),
+                    VK_RIGHT => Some(Taste::Rechts),
                     _ if (0x41..=0x5a).contains(&vk) => Some(Taste::Buchstabe(vk as u8 as char)),
                     _ => None,
                 };
@@ -359,6 +372,10 @@ fn test_haken(app: &mut App) {
     {
         if let Ok(liste) = std::env::var("VIDEOEDITOR_TESTIMPORT") {
             app.importieren(liste.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect());
+        }
+        // Gewaehlte Datei sofort abspielen, am Ende Statistik auf stderr
+        if std::env::var("VIDEOEDITOR_TESTABSPIELEN").is_ok() {
+            app.test_abspielen = true;
         }
         if let Ok(ordner) = std::env::var("VIDEOEDITOR_TESTDATEIWAHL") {
             app.dateiwahl_oeffnen_in(PathBuf::from(ordner));

@@ -32,6 +32,11 @@ pub mod sym {
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const DOKUMENT: &str = "\u{E8A5}";
     pub const SCHLOSS: &str = "\u{E72E}";
+    pub const ABSPIELEN: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const BILD_ZURUECK: &str = "\u{E892}";
+    pub const BILD_VOR: &str = "\u{E893}";
+    pub const INFO: &str = "\u{E946}";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +51,9 @@ pub enum Taste {
     Pos1,
     Ende,
     Entf,
+    Leer,
+    Links,
+    Rechts,
     Buchstabe(char),
 }
 

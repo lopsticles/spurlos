@@ -10,25 +10,31 @@ fn main() {
     let aus = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ff = wurzel.join("ffmpeg");
 
-    println!("cargo:rerun-if-changed=bruecke/ffbruecke.c");
+    const QUELLEN: [&str; 2] = ["ffbruecke", "wiedergabe"];
+    for q in QUELLEN {
+        println!("cargo:rerun-if-changed=bruecke/{q}.c");
+    }
     println!("cargo:rerun-if-changed=bruecke/ffbruecke.h");
     println!("cargo:rerun-if-changed=build.rs");
 
     let vcvars = vcvars_finden().expect("Visual Studio Build Tools (vcvars64.bat) nicht gefunden");
-    let quelle = wurzel.join("bruecke").join("ffbruecke.c");
-    let obj = aus.join("ffbruecke.obj");
     let bib = aus.join("ffbruecke.lib");
 
     // /MD passt zur Rust-MSVC-Laufzeit; /W3 /WX: Warnungen sind Fehler.
-    let skript = format!(
-        "@echo off\r\ncall \"{}\" >nul || exit /b 1\r\ncl /nologo /c /O2 /MD /W3 /WX /wd4996 /I\"{}\" \"{}\" /Fo\"{}\" || exit /b 1\r\nlib /nologo /OUT:\"{}\" \"{}\" || exit /b 1\r\n",
-        vcvars.display(),
-        ff.join("include").display(),
-        quelle.display(),
-        obj.display(),
-        bib.display(),
-        obj.display()
-    );
+    let mut skript = format!("@echo off\r\ncall \"{}\" >nul || exit /b 1\r\n", vcvars.display());
+    let mut objekte = String::new();
+    for q in QUELLEN {
+        let quelle = wurzel.join("bruecke").join(format!("{q}.c"));
+        let obj = aus.join(format!("{q}.obj"));
+        skript += &format!(
+            "cl /nologo /c /O2 /MD /W3 /WX /wd4996 /I\"{}\" \"{}\" /Fo\"{}\" || exit /b 1\r\n",
+            ff.join("include").display(),
+            quelle.display(),
+            obj.display()
+        );
+        objekte += &format!(" \"{}\"", obj.display());
+    }
+    skript += &format!("lib /nologo /OUT:\"{}\"{} || exit /b 1\r\n", bib.display(), objekte);
     let bat = aus.join("bruecke_bauen.bat");
     std::fs::write(&bat, skript).unwrap();
     let status = Command::new("cmd")
@@ -41,7 +47,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", aus.display());
     println!("cargo:rustc-link-lib=static=ffbruecke");
     println!("cargo:rustc-link-search=native={}", ff.join("lib").display());
-    for b in ["avformat", "avcodec", "avutil"] {
+    for b in ["avformat", "avcodec", "avutil", "swscale", "swresample"] {
         println!("cargo:rustc-link-lib=dylib={b}");
     }
 

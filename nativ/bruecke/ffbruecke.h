@@ -41,4 +41,66 @@ void ve_init(void);
 void ve_versionen(char *ziel, int groesse);
 int ve_analysieren(const char *pfad_utf8, VeInfo *info, char *fehler, int fehler_groesse);
 
+/* ------------------------------------------------------------ Wiedergabe (N2)
+ *
+ * Eine Quelle = geoeffnete Datei mit je einem Dekoder fuer Bild und Ton.
+ * Aufteilung auf Faeden (in Rust): ein Faden liest Pakete (ve_paket_lesen,
+ * ve_suchen), ein Faden dekodiert Bild (ve_video_*), einer Ton (ve_audio_*).
+ * Jede Funktionsgruppe darf nur von ihrem Faden aufgerufen werden.
+ * Zeiten sind Sekunden ab Dateibeginn (start_time abgezogen).
+ */
+typedef struct VeQuelle VeQuelle;
+
+typedef struct VeQuellInfo {
+    int32_t hat_video;
+    int32_t hat_audio;
+    int32_t hw_moeglich;      /* 0 Software, 1 d3d11va, 2 d3d12va */
+    int32_t rest_;
+    double dauer;
+    double bild_dauer;        /* 1/fps (Nennwert), falls ein Bild keine Dauer hat */
+    char decoder[32];
+} VeQuellInfo;
+
+/* Ein dekodiertes Bild, immer NV12 (8 Bit) oder P010 (10..16 Bit) im RAM. */
+typedef struct VeBild {
+    int32_t format;           /* 0 = NV12, 1 = P010 */
+    int32_t breite, hoehe;
+    int32_t hw;               /* 0 = Software, 1 = D3D11, 2 = D3D12 (GPU-Bilder werden in den RAM geholt) */
+    const uint8_t *ebene[2];
+    int32_t zeile[2];
+    double pts, dauer;
+    int32_t matrix, bereich, transfer, primaer;
+    void *intern;
+} VeBild;
+
+/* Dekodierter Ton: 48 kHz, float, Stereo verschraenkt. */
+typedef struct VeTon {
+    float *daten;
+    int32_t frames;
+    int32_t rest_;
+    double pts;
+} VeTon;
+
+VeQuelle *ve_quelle_oeffnen(const char *pfad_utf8, int hw, VeQuellInfo *info, char *fehler, int fehler_groesse);
+void ve_quelle_schliessen(VeQuelle *q);
+
+/* Leser: 0 = Paket, 1 = Dateiende, <0 = Fehler. art: 0 Bild, 1 Ton. */
+int ve_paket_lesen(VeQuelle *q, void **paket, int *art, int *groesse);
+void ve_paket_frei(void *paket);
+/* Springt auf das Schluesselbild an oder vor `sek`. */
+int ve_suchen(VeQuelle *q, double sek);
+
+/* senden: 0 = ok, 1 = erst empfangen, 2 = Ende, <0 Fehler (Paket NULL = Rest ausgeben).
+ * empfangen: 0 = geliefert, 1 = braucht Pakete, 2 = Ende, 3 = uebersprungen (Bild endet
+ * vor `verwerfen_bis`, -1e9 = keins), <0 Fehler. */
+int ve_video_senden(VeQuelle *q, void *paket);
+int ve_video_empfangen(VeQuelle *q, VeBild **bild, double verwerfen_bis);
+void ve_video_zuruecksetzen(VeQuelle *q);
+void ve_bild_frei(VeBild *b);
+
+int ve_audio_senden(VeQuelle *q, void *paket);
+int ve_audio_empfangen(VeQuelle *q, VeTon **ton);
+void ve_audio_zuruecksetzen(VeQuelle *q);
+void ve_ton_frei(VeTon *t);
+
 #endif

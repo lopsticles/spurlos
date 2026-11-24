@@ -1,7 +1,7 @@
 //! Anbindung an die eigene FFmpeg-Bruecke (bruecke/ffbruecke.c).
 //! Die Strukturen hier muessen 1:1 zu bruecke/ffbruecke.h passen.
 
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -138,4 +138,230 @@ pub fn analysieren(pfad: &std::path::Path) -> Result<Roh, String> {
         abtastrate: i.audio.abtastrate.max(0) as u32,
     });
     Ok(Roh { container: text(&i.container), dauer: i.dauer, video, audio })
+}
+
+// ================================================================ Wiedergabe (N2)
+//
+// Duenne Huellen um die Wiedergabe-Funktionen der Bruecke. Welche Funktion
+// von welchem Faden aufgerufen werden darf, steht in bruecke/ffbruecke.h;
+// `player.rs` haelt sich daran (Leser / Bild-Dekoder / Ton-Dekoder).
+
+
+
+#[repr(C)]
+struct VeQuellInfo {
+    hat_video: i32,
+    hat_audio: i32,
+    hw_moeglich: i32,
+    _rest: i32,
+    dauer: f64,
+    bild_dauer: f64,
+    decoder: [c_char; 32],
+}
+
+/// Ein dekodiertes Bild (NV12 oder P010) im RAM. Gibt sich beim Fallenlassen frei.
+#[repr(C)]
+pub struct VeBild {
+    pub format: i32,
+    pub breite: i32,
+    pub hoehe: i32,
+    pub hw: i32,
+    pub ebene: [*const u8; 2],
+    pub zeile: [i32; 2],
+    pub pts: f64,
+    pub dauer: f64,
+    pub matrix: i32,
+    pub bereich: i32,
+    pub transfer: i32,
+    pub primaer: i32,
+    intern: *mut c_void,
+}
+
+#[repr(C)]
+struct VeTon {
+    daten: *mut f32,
+    frames: i32,
+    _rest: i32,
+    pts: f64,
+}
+
+enum VeQuelleRoh {}
+
+extern "C" {
+    fn ve_quelle_oeffnen(pfad: *const c_char, hw: c_int, info: *mut VeQuellInfo, fehler: *mut c_char, n: c_int) -> *mut VeQuelleRoh;
+    fn ve_quelle_schliessen(q: *mut VeQuelleRoh);
+    fn ve_paket_lesen(q: *mut VeQuelleRoh, paket: *mut *mut c_void, art: *mut c_int, groesse: *mut c_int) -> c_int;
+    fn ve_paket_frei(p: *mut c_void);
+    fn ve_suchen(q: *mut VeQuelleRoh, sek: f64) -> c_int;
+    fn ve_video_senden(q: *mut VeQuelleRoh, p: *mut c_void) -> c_int;
+    fn ve_video_empfangen(q: *mut VeQuelleRoh, b: *mut *mut VeBild, verwerfen_bis: f64) -> c_int;
+    fn ve_video_zuruecksetzen(q: *mut VeQuelleRoh);
+    fn ve_bild_frei(b: *mut VeBild);
+    fn ve_audio_senden(q: *mut VeQuelleRoh, p: *mut c_void) -> c_int;
+    fn ve_audio_empfangen(q: *mut VeQuelleRoh, t: *mut *mut VeTon) -> c_int;
+    fn ve_audio_zuruecksetzen(q: *mut VeQuelleRoh);
+    fn ve_ton_frei(t: *mut VeTon);
+}
+
+/// Zeit unbekannt (Bruecke liefert dann -1e9)
+pub const KEINE_ZEIT: f64 = -1e8;
+
+pub struct QuellInfo {
+    pub hat_video: bool,
+    pub hat_audio: bool,
+    /// 0 Software, 1 d3d11va, 2 d3d12va
+    pub hw: i32,
+    pub dauer: f64,
+    pub bild_dauer: f64,
+    pub decoder: String,
+}
+
+/// Geoeffnete Datei. Wird von drei Faeden gleichzeitig benutzt – jeder nur
+/// mit seiner Funktionsgruppe (die Bruecke trennt die Zustaende).
+pub struct Quelle(*mut VeQuelleRoh);
+unsafe impl Send for Quelle {}
+unsafe impl Sync for Quelle {}
+
+impl Drop for Quelle {
+    fn drop(&mut self) {
+        unsafe { ve_quelle_schliessen(self.0) }
+    }
+}
+
+pub struct Paket(*mut c_void);
+unsafe impl Send for Paket {}
+impl Drop for Paket {
+    fn drop(&mut self) {
+        unsafe { ve_paket_frei(self.0) }
+    }
+}
+
+pub struct Bild(*mut VeBild);
+unsafe impl Send for Bild {}
+impl Drop for Bild {
+    fn drop(&mut self) {
+        unsafe { ve_bild_frei(self.0) }
+    }
+}
+impl std::ops::Deref for Bild {
+    type Target = VeBild;
+    fn deref(&self) -> &VeBild {
+        unsafe { &*self.0 }
+    }
+}
+impl Bild {
+    /// Ebene `i` als Bytes (Zeilen * Zeilenlaenge)
+    pub fn ebene(&self, i: usize) -> &[u8] {
+        let h = if i == 0 { self.hoehe } else { (self.hoehe + 1) / 2 };
+        unsafe { std::slice::from_raw_parts(self.ebene[i], (self.zeile[i].max(0) * h.max(0)) as usize) }
+    }
+}
+
+pub enum Gelesen {
+    Paket { paket: Paket, ton: bool, groesse: usize },
+    Ende,
+    Fehler,
+}
+
+pub enum Empfangen<T> {
+    Da(T),
+    Mehr,
+    /// Bild vor dem Suchziel, nicht geholt
+    Weg,
+    Ende,
+    Fehler(i32),
+}
+
+pub struct Ton {
+    pub pts: f64,
+    /// 48 kHz Stereo verschraenkt
+    pub daten: Vec<f32>,
+}
+
+impl Quelle {
+    /// `hw`: hoechste erlaubte GPU-Stufe (2 = D3D12, 1 = D3D11, 0 = nur Software)
+    pub fn oeffnen(pfad: &std::path::Path, hw: i32) -> Result<(Quelle, QuellInfo), String> {
+        let pfad_c = CString::new(pfad.to_string_lossy().as_bytes()).map_err(|_| "ungültiger Dateiname".to_string())?;
+        let mut info = std::mem::MaybeUninit::<VeQuellInfo>::zeroed();
+        let mut fehler = [0 as c_char; 256];
+        let q = unsafe { ve_quelle_oeffnen(pfad_c.as_ptr(), hw as c_int, info.as_mut_ptr(), fehler.as_mut_ptr(), fehler.len() as c_int) };
+        if q.is_null() {
+            return Err(text(&fehler));
+        }
+        let i = unsafe { info.assume_init() };
+        Ok((
+            Quelle(q),
+            QuellInfo {
+                hat_video: i.hat_video != 0,
+                hat_audio: i.hat_audio != 0,
+                hw: i.hw_moeglich,
+                dauer: i.dauer,
+                bild_dauer: i.bild_dauer,
+                decoder: text(&i.decoder),
+            },
+        ))
+    }
+
+    // --- Leser-Faden
+    pub fn lesen(&self) -> Gelesen {
+        let (mut p, mut art, mut n) = (std::ptr::null_mut(), 0, 0);
+        match unsafe { ve_paket_lesen(self.0, &mut p, &mut art, &mut n) } {
+            0 => Gelesen::Paket { paket: Paket(p), ton: art == 1, groesse: n.max(0) as usize },
+            1 => Gelesen::Ende,
+            _ => Gelesen::Fehler,
+        }
+    }
+    pub fn suchen(&self, sek: f64) -> bool {
+        unsafe { ve_suchen(self.0, sek) >= 0 }
+    }
+
+    // --- Bild-Faden. Liefert false, wenn der Dekoder erst Bilder abgeben muss.
+    pub fn video_senden(&self, p: Option<&Paket>) -> Result<bool, i32> {
+        match unsafe { ve_video_senden(self.0, p.map_or(std::ptr::null_mut(), |p| p.0)) } {
+            0 | 2 => Ok(true),
+            1 => Ok(false),
+            rc => Err(rc),
+        }
+    }
+    /// `verwerfen_bis`: Bilder, die vor dieser Zeit enden, ueberspringen (bildgenaues Suchen)
+    pub fn video_empfangen(&self, verwerfen_bis: Option<f64>) -> Empfangen<Bild> {
+        let mut b = std::ptr::null_mut();
+        match unsafe { ve_video_empfangen(self.0, &mut b, verwerfen_bis.unwrap_or(-1e9)) } {
+            0 => Empfangen::Da(Bild(b)),
+            1 => Empfangen::Mehr,
+            3 => Empfangen::Weg,
+            2 => Empfangen::Ende,
+            rc => Empfangen::Fehler(rc),
+        }
+    }
+    pub fn video_zuruecksetzen(&self) {
+        unsafe { ve_video_zuruecksetzen(self.0) }
+    }
+
+    // --- Ton-Faden
+    pub fn audio_senden(&self, p: Option<&Paket>) -> Result<bool, i32> {
+        match unsafe { ve_audio_senden(self.0, p.map_or(std::ptr::null_mut(), |p| p.0)) } {
+            0 | 2 => Ok(true),
+            1 => Ok(false),
+            rc => Err(rc),
+        }
+    }
+    pub fn audio_empfangen(&self) -> Empfangen<Ton> {
+        let mut t = std::ptr::null_mut();
+        match unsafe { ve_audio_empfangen(self.0, &mut t) } {
+            0 => unsafe {
+                let r = &*t;
+                let daten = std::slice::from_raw_parts(r.daten, r.frames.max(0) as usize * 2).to_vec();
+                let pts = r.pts;
+                ve_ton_frei(t);
+                Empfangen::Da(Ton { pts, daten })
+            },
+            1 => Empfangen::Mehr,
+            2 => Empfangen::Ende,
+            rc => Empfangen::Fehler(rc),
+        }
+    }
+    pub fn audio_zuruecksetzen(&self) {
+        unsafe { ve_audio_zuruecksetzen(self.0) }
+    }
 }
