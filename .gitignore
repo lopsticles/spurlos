@@ -1,19 +1,16 @@
-node_modules/
-dist/
-src-tauri/target/
-src-tauri/gen/
-vendor/
-_downloads/
+# Programmpakete und heruntergeladene Werkzeuge nicht ins Repo
 release/
-# Laufzeitdaten (WebView2-Profil, Projekte) gehoeren nicht ins Repo
+_downloads/
+vendor/
+# Laufzeitdaten (Projekte, Einstellungen) gehoeren nicht ins Repo
 daten/
 # Videos nie ins Repo
 *.mp4
 *.mov
 *.mkv
 *.m4a
-# Native Version: Build, eingefrorene Crate-Quellen (Versionen + Pruefsummen
-# stehen in nativ/Cargo.lock) und FFmpeg-Binaerdateien nicht ins Repo
+# Build, eingefrorene Crate-Quellen (Versionen + Pruefsummen stehen in
+# nativ/Cargo.lock) und FFmpeg-Binaerdateien nicht ins Repo
 nativ/target/
 nativ/target-mess/
 nativ/crates/

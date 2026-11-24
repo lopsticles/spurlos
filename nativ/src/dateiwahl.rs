@@ -52,6 +52,8 @@ pub enum Ergebnis {
     Offen,
     Abbrechen,
     Importieren(Vec<PathBuf>),
+    /// Modus Zielordner: dieser Ordner wurde gewaehlt
+    Ordner(PathBuf),
 }
 
 pub struct Dateiwahl {
@@ -66,6 +68,8 @@ pub struct Dateiwahl {
     orte: Vec<Ort>,
     /// Zeilen-Hoehe der Liste beim letzten Zeichnen (fuer Bild-hoch/runter)
     sichtbare_zeilen: usize,
+    /// Nur Ordner zeigen und einen Zielordner waehlen (Export)
+    nur_ordner: bool,
 }
 
 impl Dateiwahl {
@@ -100,7 +104,17 @@ impl Dateiwahl {
             fehler: None,
             orte,
             sichtbare_zeilen: 10,
+            nur_ordner: false,
         };
+        d.oeffnen(start);
+        d
+    }
+
+    /// Zielordner waehlen (nur Ordner sichtbar)
+    pub fn zielordner(start: Option<PathBuf>) -> Dateiwahl {
+        let mut d = Dateiwahl::neu(None);
+        d.nur_ordner = true;
+        let start = start.filter(|p| p.is_dir()).or_else(|| d.ordner.clone());
         d.oeffnen(start);
         d
     }
@@ -120,6 +134,9 @@ impl Dateiwahl {
         };
         self.eintraege = eintraege;
         self.fehler = fehler;
+        if self.nur_ordner {
+            self.eintraege.retain(|e| e.ordner);
+        }
         self.auswahl = vec![false; self.eintraege.len()];
         self.cursor = None;
         self.anker = None;
@@ -242,7 +259,8 @@ impl Dateiwahl {
 
         // Kopf
         let (kopf, rest) = dlg.oben_ab(50.0);
-        g.text("Medien importieren", kopf.innen_xy(18.0, 0.0), Stil::ui(15.0).fett(), ui::TEXT);
+        let titel = if self.nur_ordner { "Zielordner wählen" } else { "Medien importieren" };
+        g.text(titel, kopf.innen_xy(18.0, 0.0), Stil::ui(15.0).fett(), ui::TEXT);
         let x = R::neu(kopf.rechts() - 44.0, kopf.y + 9.0, 32.0, 32.0);
         if ui.knopf(x, Some(sym::SCHLIESSEN), "", KnopfArt::Flach, true) {
             ergebnis = Ergebnis::Abbrechen;
@@ -269,10 +287,18 @@ impl Dateiwahl {
         g.linie((fuss.x, fuss.y + 0.5), (fuss.rechts(), fuss.y + 0.5), ui::RAND, 1.0);
         let fuss_innen = fuss.innen_xy(16.0, 13.0);
         let anzahl = self.anzahl_gewaehlt();
-        let (imp, rest_f) = fuss_innen.rechts_ab(150.0);
-        let titel = if anzahl > 1 { format!("{anzahl} importieren") } else { "Importieren".to_string() };
-        if ui.knopf(imp, Some(sym::PLUS), &titel, KnopfArt::Primaer, anzahl > 0) {
-            ergebnis = Ergebnis::Importieren(self.gewaehlt());
+        let (imp, rest_f) = fuss_innen.rechts_ab(if self.nur_ordner { 200.0 } else { 150.0 });
+        if self.nur_ordner {
+            if ui.knopf(imp, Some(sym::ORDNER), "Diesen Ordner wählen", KnopfArt::Primaer, self.ordner.is_some()) {
+                if let Some(o) = self.ordner.clone() {
+                    ergebnis = Ergebnis::Ordner(o);
+                }
+            }
+        } else {
+            let titel = if anzahl > 1 { format!("{anzahl} importieren") } else { "Importieren".to_string() };
+            if ui.knopf(imp, Some(sym::PLUS), &titel, KnopfArt::Primaer, anzahl > 0) {
+                ergebnis = Ergebnis::Importieren(self.gewaehlt());
+            }
         }
         let (abbr, rest_f) = rest_f.rechts_ab(118.0);
         let abbr = R::neu(abbr.x, abbr.y, abbr.w - 10.0, abbr.h);

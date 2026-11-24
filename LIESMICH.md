@@ -1,83 +1,90 @@
 # VideoEditor
 
-Portabler, CapCut-ähnlicher Videoeditor für Windows. Tauri 2 (Rust) + Web-Oberfläche,
-FFmpeg mit Intel QSV (Arc B580). Plan: Obsidian-Vault `Projekte/Videoeditor/Videoeditor-Plan.md`.
+Portabler, privater Videoeditor für Windows. Native Oberfläche in Rust direkt auf
+den in Windows eingebauten Schnittstellen (Win32, Direct3D 11/12, Direct2D,
+DirectWrite, WASAPI). Einziger fremder Baustein ist **FFmpeg** (Dekodieren,
+Export). Plan und Stand: Obsidian-Vault `Projekte/Videoeditor/`.
+
+Die frühere Fassung mit Tauri/WebView2 liegt im Git unter dem Tag `webview-stand`.
 
 ## Harte Regel: keine Kopien der Videos
 
-- Vorschau liest das Original per internem `media:`-Protokoll in 4-MB-Blöcken (nur RAM,
-  `Cache-Control: no-store`). Die Oberfläche kennt nur IDs, keine Pfade.
-- Nur Dateien, die der Nutzer im Dialog wählt oder ins Fenster zieht, sind lesbar.
-- Vorschaubilder entstehen nur in `<canvas>` im RAM.
-- WebView2-Profil (`daten\webview2-profil`) wird bei jedem Start gelöscht,
-  Disk- und Media-Cache sind abgeschaltet, kein Crash-Reporter.
-- Die exe ist von der Windows-Fehlerberichterstattung ausgenommen, Panik = sofortiges Ende.
+- Vorschau, Filmstreifen und Ton entstehen nur im Arbeitsspeicher bzw. auf der
+  Grafikkarte. Es gibt keinen Zwischenspeicher auf der Platte.
+- Geschrieben wird nur der Export – direkt aus den Originalen in die Zieldatei.
+  Bricht er ab oder scheitert er, wird die unfertige Datei gelöscht.
+- Kein Windows-Dateidialog: Der würde Vorschaubilder im `thumbcache` ablegen und
+  „Zuletzt verwendet“ füllen. Der eigene Datei-Browser liest nur Name, Größe, Datum.
+  Netzlaufwerke werden nicht angezeigt, Cloud-Platzhalter sind nicht wählbar.
+- Keine Metadaten der Quellen im Export (Handyvideos enthalten oft den GPS-Ort).
+- Das Programm enthält keinen Netzwerkcode; FFmpeg öffnet nur lokale Dateien
+  (`protocol_whitelist=file`). Geprüft: 10 Starts mit Wiedergabe → 0 Verbindungen.
+- Die exe ist von der Windows-Fehlerberichterstattung ausgenommen, keine Dumps.
 
 ## Ordner
 
 | Pfad | Inhalt |
 |---|---|
-| `src/` | Oberfläche (TypeScript, ohne Framework) |
-| `src-tauri/src/` | Rust-Kern: `medien.rs` (ffprobe, Protokoll), `haertung.rs`, `pfade.rs` |
-| `werkzeuge/paketieren.ps1` | baut `release\VideoEditor\` (portabel) |
+| `nativ/src/` | Rust: Oberfläche, Player, Timeline, Export |
+| `nativ/bruecke/` | eigene C-Brücke zu FFmpeg (Analyse, Dekodieren, Vorschaubilder) |
+| `nativ/ressourcen/` | Versionsangaben und Manifest der exe |
+| `nativ/crates/` | eingefrorene `windows`-Crate (`cargo vendor`) – nicht im Git |
+| `nativ/ffmpeg/` | FFmpeg 9.0 gpl-shared (BtbN), Header + DLLs – nicht im Git |
+| `werkzeuge/paketieren.ps1` | baut `release\VideoEditor-nativ\` (portabel, ~183 MB) |
 | `werkzeuge/haerten.ps1` | **als Admin**: Firewall-Sperre, Auslagerungsdatei, WER-Dumps |
-| `vendor/` | ffmpeg/ffprobe (BtbN GPL 9.0, mit libvpl) und fester WebView2-Stand – nicht im Git |
 
-## Entwickeln
+## Bauen
+
+Voraussetzungen: Rust (MSVC), Visual Studio Build Tools (C-Compiler für die Brücke).
+Gebaut wird ohne Internet.
 
 ```powershell
-npm install
-npx tauri dev          # Debug mit Live-Reload
-powershell -ExecutionPolicy Bypass -File werkzeuge\paketieren.ps1   # portabler Ordner
+cd nativ
+cargo build                 # Debug
+cargo test                  # Unit-Tests
+powershell -ExecutionPolicy Bypass -File ..\werkzeuge\paketieren.ps1   # portabler Ordner
 ```
 
-Automatischer Test im Debug-Build: `$env:VIDEOEDITOR_TESTIMPORT = "C:\a.mp4;C:\b.mp4"`
-importiert beim Start und spielt ab (Statistik mit verworfenen Bildern eingeblendet).
-Im Release-Build ist das ausgebaut.
+Automatische Tests im Debug-Build (im Release ausgebaut):
 
-## Netz
+| Variable | Wirkung |
+|---|---|
+| `VIDEOEDITOR_TESTIMPORT=a.mp4;b.mp4` | beim Start importieren |
+| `VIDEOEDITOR_TESTABSPIELEN=1` | sofort abspielen, am Ende Statistik auf stderr |
+| `VIDEOEDITOR_TESTTIMELINE=n` | alles an die Timeline, jeden Clip in n Teile |
+| `VIDEOEDITOR_TESTEXPORT=ziel.mp4` | Timeline sofort exportieren |
+| `VIDEOEDITOR_MESSEN=1` | Zeitmessung (Dekodieren, Hochladen) alle 2 s |
 
-- WebView2 startet mit totem Proxy (`127.0.0.1:9`) und `--host-resolver-rules=MAP * ~NOTFOUND`
-  – alles, was über den Chromium-Netzstapel läuft, kommt nicht raus.
-- ffmpeg/ffprobe nur mit `-protocol_whitelist file`.
-- Konto-Anbindung abgeschaltet: Der WebView2-Browserprozess fragte über den Windows-
-  Kontomanager (WAM → WinHTTP, also am Proxy vorbei) Kontodaten bei Microsoft 365 ab
-  (`substrate.office.com`, 52.97/52.98.x.x). Abgeschaltet über `--disable-features=
-  msEdgeOSAccountInfoSubstrate,msImplicitSignin,msOneAuthWAM,…` (siehe `haertung.rs`).
-  Ergebnis 2026-11-24: 10 von 10 Starts ohne Verbindung (vorher etwa jeder zweite).
-- Weil der WebView2-Stand fest im Programmordner liegt, gilt das auf jedem PC gleich –
-  keine Firewall-Einstellung nötig. Eine Firewall-Regel (`werkzeuge\haerten.ps1` bzw. in
-  einer Fremd-Firewall wie Norton) bleibt als zweite Schicht sinnvoll.
-- **Wichtig beim Aktualisieren des WebView2-Stands:** Feature-Namen können sich ändern →
-  danach die Netzprüfung wiederholen.
+**Virenscanner:** Neue, unsignierte Builds können als unbekannt blockiert werden
+(Norton: „IDP.HELU“). Für die Weitergabe ist eine Code-Signatur vorgesehen.
+
+## Technik in Kürze
+
+- **Dekodieren:** GPU in der Reihenfolge D3D12 → D3D11 → Software. D3D12-Bilder
+  holt die Brücke über einen Puffer im Grafikspeicher in den RAM (4–7 ms je
+  4K-Bild); ein eigener Shader rechnet YUV → RGB, dreht und bildet HDR mit
+  derselben Kurve wie der Export auf SDR ab.
+- **Ton:** WASAPI, ein durchgehender Tonstrom über alle Clips; die Geräteposition
+  ist die Uhr, das Bild folgt ihr.
+- **Timeline:** magnetische Hauptspur; immer aktueller + nächster Clip vorbereitet.
+- **Export:** ein `ffmpeg.exe`-Aufruf mit Filtergraph. Dekodierung erst schnell
+  (d3d11va); meldet FFmpeg kaputte Bilder (sehr hohe Bitraten), automatischer
+  Neustart mit d3d12va. Kodierer: Intel QSV → NVIDIA NVENC → AMD AMF → Software.
+  HDR wird in SDR umgerechnet oder (HEVC/AV1) behalten; VFR → feste Bildrate.
 
 ## Tasten
 
 | Taste | Funktion |
 |---|---|
-| Leertaste | Abspielen / Pause (Quelle oder Timeline) |
+| Leertaste, K / L | Abspielen / Pause |
 | ← / → | ein Bild zurück / vor |
 | Umschalt + ← / → | eine Sekunde |
-| J / K / L | 5 s zurück / Pause / abspielen |
+| J | 5 Sekunden zurück |
 | Pos1 / Ende | Anfang / Ende |
-| S | am Abspielkopf teilen |
-| Entf | ausgewählten Clip löschen (Lücke schließt sich) |
-| Strg + Z / Strg + Y | Rückgängig / Wiederholen |
-| + / − , Strg + Mausrad | Timeline zoomen |
-| Umschalt + Z | ganze Timeline zeigen |
-| M | Ton an/aus |
-| I | Wiedergabe-Statistik |
-| Strg + I | Importieren |
-| Strg + E | Exportieren |
-
-## Timeline (Stufe 2)
-
-- Magnetische Hauptspur: Clips liegen lückenlos hintereinander.
-- Clip aus dem Medienbereich ziehen (Einfügemarke zeigt die Stelle), doppelklicken oder ＋ (anhängen).
-- Clip ziehen = verschieben, Kante ziehen = trimmen (rechte Kante rastet am Abspielkopf ein).
-- Export: ein ffmpeg-Aufruf, Filtergraph aus der Timeline, Hardware-Dekodierung (d3d11va)
-  und -Kodierung (QSV) auf der Arc, VFR → feste Bildrate, HDR → SDR per Tonemapping
-  (oder HDR behalten bei HEVC/AV1), keine Metadaten der Quellen (GPS!). Abbruch oder Fehler
-  löschen die unfertige Zieldatei.
-- Debug-Test: `VIDEOEDITOR_TESTEXPORT=C:\ziel.mp4` zusätzlich zu `VIDEOEDITOR_TESTIMPORT`
-  teilt, löscht und exportiert automatisch.
+| S | Clip am Kopf teilen |
+| Entf | gewählten Clip löschen (bzw. Medium im Medienbereich) |
+| Strg+Z / Strg+Y | Rückgängig / Wiederholen |
+| + / − , Strg+Mausrad | Timeline-Zoom |
+| Strg+I | Importieren |
+| Strg+E | Exportieren |
+| I | Statistik (Dekoder, verworfene Bilder, Puffer, A/V) |

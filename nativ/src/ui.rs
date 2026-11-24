@@ -76,6 +76,8 @@ pub struct Eingabe {
     pub doppel: bool,
     pub rad: f32,
     pub taste: Option<Taste>,
+    /// Getippte Zeichen (WM_CHAR) in diesem Ereignis
+    pub zeichen: Vec<char>,
     pub strg: bool,
     pub umschalt: bool,
     /// Wo die linke Taste zuletzt gedrueckt wurde
@@ -89,6 +91,7 @@ impl Eingabe {
         self.doppel = false;
         self.rad = 0.0;
         self.taste = None;
+        self.zeichen.clear();
     }
 }
 

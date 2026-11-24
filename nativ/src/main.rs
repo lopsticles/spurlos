@@ -14,6 +14,8 @@ mod grafik;
 mod haertung;
 mod medien;
 mod dekoder;
+mod export;
+mod exportdialog;
 mod filmstreifen;
 mod pfade;
 mod projekt;
@@ -271,6 +273,13 @@ extern "system" fn fensterproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_CHAR => {
+                // Getippte Zeichen (Texteingabe); Steuerzeichen kommen als Tasten
+                if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control()) {
+                    ereignis(hwnd, |z| z.eingabe.zeichen.push(c));
+                }
+                LRESULT(0)
+            }
             WM_DROPFILES => {
                 // Pfade kommen vom Betriebssystem = Auswahl durch den Nutzer.
                 let hdrop = HDROP(wparam.0 as *mut _);
@@ -346,7 +355,7 @@ fn main() -> Result<()> {
         let weck: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = PostMessageW(Some(HWND(hwnd_wert as *mut _)), WM_WECKEN, WPARAM(0), LPARAM(0));
         });
-        let mut app = App::neu(weck, ff::versionen(), pfade.ffmpeg.is_some());
+        let mut app = App::neu(weck, ff::versionen(), pfade.ffmpeg.clone());
         test_haken(&mut app);
 
         let echte_dpi = GetDpiForWindow(hwnd) as f32;
@@ -369,6 +378,8 @@ fn main() -> Result<()> {
             let _ = TranslateMessage(&nachricht);
             DispatchMessageW(&nachricht);
         }
+        // Aufraeumen: laufenden Export beenden (unfertige Datei wird geloescht), Player stoppen
+        FENSTER.with(|z| drop(z.borrow_mut().take()));
     }
     Ok(())
 }
@@ -389,6 +400,10 @@ fn test_haken(app: &mut App) {
         // Alle importierten Medien an die Timeline haengen und die Timeline zeigen
         if std::env::var("VIDEOEDITOR_TESTTIMELINE").is_ok() {
             app.test_timeline = true;
+        }
+        // Timeline (mit TESTTIMELINE) sofort hierhin exportieren
+        if let Ok(z) = std::env::var("VIDEOEDITOR_TESTEXPORT") {
+            app.test_export = Some(PathBuf::from(z));
         }
         if let Ok(ordner) = std::env::var("VIDEOEDITOR_TESTDATEIWAHL") {
             app.dateiwahl_oeffnen_in(PathBuf::from(ordner));

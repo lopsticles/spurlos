@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dateiwahl::{Dateiwahl, Ergebnis};
+use crate::export::ExportClip;
+use crate::exportdialog::{DialogErgebnis, ExportDialog, ExportKontext};
 use crate::filmstreifen::Filmstreifen;
 use crate::grafik::{Farbe, Grafik, Stil, R};
 use crate::medien::{self, Art, Bibliothek, MedienInfo};
@@ -64,7 +66,13 @@ pub struct App {
     medien_scroll: f32,
     weck: Arc<dyn Fn() + Send + Sync>,
     pub ffmpeg_version: String,
-    ffmpeg_exe: bool,
+    /// ffmpeg.exe im Programmordner (Export)
+    ffmpeg: Option<PathBuf>,
+    export_dialog: Option<ExportDialog>,
+    /// Zuletzt gewaehlter Exportordner
+    export_ordner: Option<PathBuf>,
+    /// Nur Test: Timeline sofort hierhin exportieren
+    pub test_export: Option<PathBuf>,
     // Timeline (N3)
     projekt: Projekt,
     zl: Zeitleiste,
@@ -96,7 +104,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn neu(weck: Arc<dyn Fn() + Send + Sync>, ffmpeg_version: String, ffmpeg_exe: bool) -> App {
+    pub fn neu(weck: Arc<dyn Fn() + Send + Sync>, ffmpeg_version: String, ffmpeg: Option<PathBuf>) -> App {
         let (sender, empfaenger) = channel();
         App {
             bib: Bibliothek::default(),
@@ -111,7 +119,10 @@ impl App {
             film: Filmstreifen::neu(weck.clone()),
             weck,
             ffmpeg_version,
-            ffmpeg_exe,
+            ffmpeg,
+            export_dialog: None,
+            export_ordner: None,
+            test_export: None,
             projekt: Projekt::default(),
             zl: Zeitleiste::default(),
             kopf: 0.0,
@@ -214,6 +225,14 @@ impl App {
                 }
             }
             self.modus = Modus::Timeline;
+        }
+        if let (Some(ziel), false) = (self.test_export.clone(), self.projekt.clips.is_empty() || !self.offen.is_empty()) {
+            self.test_export = None;
+            self.export_oeffnen();
+            if let Some(mut d) = self.export_dialog.take() {
+                d.sofort_starten(&self.export_kontext(), ziel);
+                self.export_dialog = Some(d);
+            }
         }
         neu
     }
@@ -336,7 +355,7 @@ impl App {
     pub fn zeichnen(&mut self, g: &Grafik, e: &crate::ui::Eingabe, fenster: R) {
         self.player_pflegen(g);
         g.beginnen(ui::HINTERGRUND);
-        let ui = Ui { g, e, gesperrt: self.dateiwahl.is_some() };
+        let ui = Ui { g, e, gesperrt: self.dateiwahl.is_some() || self.export_dialog.is_some() };
 
         let (kopf, rest) = fenster.oben_ab(44.0);
         let (zeitleiste, mitte) = rest.unten_ab(214.0);
@@ -371,13 +390,61 @@ impl App {
                     self.letzter_ordner = dw.ordner().map(|p| p.to_path_buf());
                     self.importieren(v);
                 }
+                Ergebnis::Ordner(_) => {}
             }
+        }
+
+        // Export-Dialog obenauf
+        if let Some(mut d) = self.export_dialog.take() {
+            let ui2 = Ui { g, e, gesperrt: false };
+            let k = self.export_kontext();
+            let bib = &self.bib;
+            match d.zeichnen(&ui2, fenster, &k, |p| bib.ist_quelle(p)) {
+                DialogErgebnis::Offen => {
+                    self.braucht_bilder |= d.laeuft();
+                    if let (Some((phase, sicher)), true, false) = (d.ergebnis(), self.test_timeline, self.test_gemeldet) {
+                        self.test_gemeldet = true;
+                        eprintln!("TEST-EXPORT {phase:?} sicher={sicher}");
+                    }
+                    self.export_dialog = Some(d);
+                }
+                DialogErgebnis::Schliessen => self.export_ordner = Some(d.ordner().to_path_buf()),
+            }
+        }
+    }
+
+    /// Timeline-Clips mit ihren Medien fuer den Export
+    fn export_kontext(&self) -> ExportKontext<'_> {
+        let medien = &self.bib.medien;
+        ExportKontext {
+            clips: self
+                .projekt
+                .clips
+                .iter()
+                .filter_map(|c| {
+                    let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
+                    Some(ExportClip { info, ein: c.ein, aus: c.aus })
+                })
+                .collect(),
+            aufloesung: self.projekt.aufloesung(medien),
+            fps: self.projekt.fps(medien),
+            ffmpeg: self.ffmpeg.as_deref(),
+            weck: self.weck.clone(),
+        }
+    }
+
+    pub fn export_oeffnen(&mut self) {
+        if self.export_dialog.is_none() && !self.projekt.clips.is_empty() {
+            let k = self.export_kontext();
+            let d = ExportDialog::neu(&k.clips, self.export_ordner.clone());
+            self.export_dialog = Some(d);
         }
     }
 
     fn taste(&mut self, t: Taste, e: &crate::ui::Eingabe) {
         match t {
             Taste::Buchstabe('I') if e.strg => return self.dateiwahl_oeffnen(),
+            Taste::Buchstabe('E') if e.strg => return self.export_oeffnen(),
             Taste::Buchstabe('Z') if e.strg && !e.umschalt => return self.projekt.rueckgaengig(),
             Taste::Buchstabe('Y') if e.strg => return self.projekt.wiederholen(),
             Taste::Buchstabe('Z') if e.strg => return self.projekt.wiederholen(),
@@ -488,14 +555,15 @@ impl App {
         }
         let bw = ui.knopf_breite(true, "Exportieren");
         let (exp, rest) = rest.rechts_ab(bw);
-        // Export kommt in N4
-        ui.knopf(exp, Some(sym::EXPORT), "Exportieren", KnopfArt::Primaer, false);
+        if ui.knopf(exp, Some(sym::EXPORT), "Exportieren", KnopfArt::Primaer, !self.projekt.clips.is_empty()) {
+            self.export_oeffnen();
+        }
         let status = if !self.offen.is_empty() {
             (format!("Analysiere {} Datei(en) …", self.offen.len()), ui::LEISE)
         } else if let Some(f) = self.fehler.last() {
             let mehr = if self.fehler.len() > 1 { format!(" (+{} weitere)", self.fehler.len() - 1) } else { String::new() };
             (format!("Nicht importiert: {f}{mehr}"), ui::FEHLER)
-        } else if !self.ffmpeg_exe {
+        } else if self.ffmpeg.is_none() {
             ("ffmpeg.exe fehlt im Programmordner (für den Export nötig)".to_string(), ui::WARN)
         } else {
             (String::new(), ui::LEISE)
