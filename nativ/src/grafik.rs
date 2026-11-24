@@ -1,0 +1,402 @@
+//! Zeichnen mit den in Windows eingebauten Grafikschnittstellen:
+//! Direct3D 11 (Geraet + Swapchain, spaeter Video-Texturen und Shader),
+//! Direct2D (Flaechen, Linien) und DirectWrite (Schrift).
+//! Gezeichnet wird in DIPs (1/96 Zoll); Direct2D rechnet die DPI selbst um.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+
+use windows::core::{Interface, Result, HSTRING};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+// ---------------------------------------------------------------- Grundtypen
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct R {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl R {
+    pub const fn neu(x: f32, y: f32, w: f32, h: f32) -> R {
+        R { x, y, w, h }
+    }
+    pub fn rechts(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn unten(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn enthaelt(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.0 < self.rechts() && p.1 >= self.y && p.1 < self.unten()
+    }
+    pub fn innen(&self, d: f32) -> R {
+        R::neu(self.x + d, self.y + d, (self.w - 2.0 * d).max(0.0), (self.h - 2.0 * d).max(0.0))
+    }
+    pub fn innen_xy(&self, dx: f32, dy: f32) -> R {
+        R::neu(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+    }
+    /// Oberen Streifen abschneiden: (Streifen, Rest)
+    pub fn oben_ab(&self, h: f32) -> (R, R) {
+        let h = h.min(self.h);
+        (R::neu(self.x, self.y, self.w, h), R::neu(self.x, self.y + h, self.w, self.h - h))
+    }
+    pub fn unten_ab(&self, h: f32) -> (R, R) {
+        let h = h.min(self.h);
+        (R::neu(self.x, self.unten() - h, self.w, h), R::neu(self.x, self.y, self.w, self.h - h))
+    }
+    pub fn links_ab(&self, w: f32) -> (R, R) {
+        let w = w.min(self.w);
+        (R::neu(self.x, self.y, w, self.h), R::neu(self.x + w, self.y, self.w - w, self.h))
+    }
+    pub fn rechts_ab(&self, w: f32) -> (R, R) {
+        let w = w.min(self.w);
+        (R::neu(self.rechts() - w, self.y, w, self.h), R::neu(self.x, self.y, self.w - w, self.h))
+    }
+    /// Groesstes Rechteck mit Seitenverhaeltnis `v` (Breite/Hoehe), mittig.
+    pub fn einpassen(&self, v: f32) -> R {
+        if v <= 0.0 || self.w <= 0.0 || self.h <= 0.0 {
+            return *self;
+        }
+        let (w, h) = if self.w / self.h > v { (self.h * v, self.h) } else { (self.w, self.w / v) };
+        R::neu(self.x + (self.w - w) / 2.0, self.y + (self.h - h) / 2.0, w, h)
+    }
+    fn d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x, top: self.y, right: self.rechts(), bottom: self.unten() }
+    }
+}
+
+/// Farbe als 0xRRGGBB
+#[derive(Clone, Copy, PartialEq)]
+pub struct Farbe(pub u32, pub f32);
+
+impl Farbe {
+    pub const fn hex(c: u32) -> Farbe {
+        Farbe(c, 1.0)
+    }
+    pub const fn alpha(self, a: f32) -> Farbe {
+        Farbe(self.0, a)
+    }
+    fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: ((self.0 >> 16) & 0xff) as f32 / 255.0,
+            g: ((self.0 >> 8) & 0xff) as f32 / 255.0,
+            b: (self.0 & 0xff) as f32 / 255.0,
+            a: self.1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Schrift {
+    Ui,
+    Mono,
+    /// Segoe Fluent Icons (in Windows 11 eingebaut)
+    Symbol,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ausrichtung {
+    Links,
+    Mitte,
+    Rechts,
+}
+
+#[derive(Clone, Copy)]
+pub struct Stil {
+    pub groesse: f32,
+    pub fett: bool,
+    pub schrift: Schrift,
+    pub ausrichtung: Ausrichtung,
+    /// Mehrzeilig umbrechen (sonst eine Zeile mit "…")
+    pub umbruch: bool,
+}
+
+impl Stil {
+    pub const fn ui(groesse: f32) -> Stil {
+        Stil { groesse, fett: false, schrift: Schrift::Ui, ausrichtung: Ausrichtung::Links, umbruch: false }
+    }
+    pub const fn mono(groesse: f32) -> Stil {
+        Stil { groesse, fett: false, schrift: Schrift::Mono, ausrichtung: Ausrichtung::Links, umbruch: false }
+    }
+    pub const fn symbol(groesse: f32) -> Stil {
+        Stil { groesse, fett: false, schrift: Schrift::Symbol, ausrichtung: Ausrichtung::Mitte, umbruch: false }
+    }
+    pub const fn fett(mut self) -> Stil {
+        self.fett = true;
+        self
+    }
+    pub const fn mitte(mut self) -> Stil {
+        self.ausrichtung = Ausrichtung::Mitte;
+        self
+    }
+    pub const fn rechts(mut self) -> Stil {
+        self.ausrichtung = Ausrichtung::Rechts;
+        self
+    }
+    pub const fn umbrechen(mut self) -> Stil {
+        self.umbruch = true;
+        self
+    }
+}
+
+struct Format {
+    format: IDWriteTextFormat,
+    auslassung: IDWriteInlineObject,
+}
+
+// ---------------------------------------------------------------- Grafik
+
+pub struct Grafik {
+    _d3d: ID3D11Device,
+    swap: IDXGISwapChain1,
+    ctx: ID2D1DeviceContext,
+    dwrite: IDWriteFactory,
+    pinsel: ID2D1SolidColorBrush,
+    formate: RefCell<HashMap<(u32, bool, Schrift), Format>>,
+    dpi: f32,
+    ziel_gesetzt: bool,
+}
+
+impl Grafik {
+    pub fn neu(hwnd: HWND, dpi: f32) -> Result<Grafik> {
+        unsafe {
+            let mut d3d = None;
+            // BGRA-Unterstuetzung ist fuer Direct2D noetig. Video-Unterstuetzung fuer d3d11va (N2).
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                flags,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d: ID3D11Device = d3d.unwrap();
+            let dxgi_geraet: IDXGIDevice = d3d.cast()?;
+            let fabrik: IDXGIFactory2 = dxgi_geraet.GetAdapter()?.GetParent()?;
+
+            let beschr = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 0,
+                Height: 0,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_NONE,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+                Stereo: false.into(),
+            };
+            let swap = fabrik.CreateSwapChainForHwnd(&d3d, hwnd, &beschr, None, None)?;
+            let _ = fabrik.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+            let d2d_fabrik: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_geraet = d2d_fabrik.CreateDevice(&dxgi_geraet)?;
+            let ctx = d2d_geraet.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let pinsel = ctx.CreateSolidColorBrush(&Farbe::hex(0xffffff).d2d(), None)?;
+
+            let mut g = Grafik {
+                _d3d: d3d,
+                swap,
+                ctx,
+                dwrite,
+                pinsel,
+                formate: RefCell::new(HashMap::new()),
+                dpi,
+                ziel_gesetzt: false,
+            };
+            g.ziel_setzen()?;
+            Ok(g)
+        }
+    }
+
+    fn ziel_setzen(&mut self) -> Result<()> {
+        unsafe {
+            let flaeche: IDXGISurface = self.swap.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let bild = self.ctx.CreateBitmapFromDxgiSurface(&flaeche, Some(&props))?;
+            self.ctx.SetTarget(&bild);
+            self.ctx.SetDpi(self.dpi, self.dpi);
+            self.ziel_gesetzt = true;
+        }
+        Ok(())
+    }
+
+    /// Nach WM_SIZE / WM_DPICHANGED
+    pub fn groesse_aendern(&mut self, breite: u32, hoehe: u32, dpi: f32) -> Result<()> {
+        if breite == 0 || hoehe == 0 {
+            return Ok(());
+        }
+        self.dpi = dpi;
+        unsafe {
+            self.ctx.SetTarget(None);
+            self.ziel_gesetzt = false;
+            self.swap.ResizeBuffers(0, breite, hoehe, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.ziel_setzen()
+    }
+
+    pub fn beginnen(&self, hintergrund: Farbe) {
+        unsafe {
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.Clear(Some(&hintergrund.d2d()));
+        }
+    }
+
+    /// Ende des Bildes. Fehler = Geraet verloren (Treiber-Neustart) -> neu anlegen.
+    pub fn zeigen(&self) -> Result<()> {
+        unsafe {
+            self.ctx.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()
+        }
+    }
+
+    pub fn bereit(&self) -> bool {
+        self.ziel_gesetzt
+    }
+
+    fn pinsel(&self, f: Farbe) -> &ID2D1SolidColorBrush {
+        unsafe { self.pinsel.SetColor(&f.d2d()) };
+        &self.pinsel
+    }
+
+    pub fn flaeche(&self, r: R, f: Farbe) {
+        unsafe { self.ctx.FillRectangle(&r.d2d(), self.pinsel(f)) }
+    }
+
+    pub fn rund(&self, r: R, radius: f32, f: Farbe) {
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.FillRoundedRectangle(&rr, self.pinsel(f)) }
+    }
+
+    pub fn rund_rahmen(&self, r: R, radius: f32, f: Farbe, dicke: f32) {
+        let r = r.innen(dicke / 2.0);
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.DrawRoundedRectangle(&rr, self.pinsel(f), dicke, None) }
+    }
+
+    pub fn linie(&self, a: (f32, f32), b: (f32, f32), f: Farbe, dicke: f32) {
+        unsafe {
+            self.ctx.DrawLine(Vector2 { X: a.0, Y: a.1 }, Vector2 { X: b.0, Y: b.1 }, self.pinsel(f), dicke, None)
+        }
+    }
+
+    pub fn clip(&self, r: R) {
+        unsafe { self.ctx.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
+    }
+
+    pub fn clip_ende(&self) {
+        unsafe { self.ctx.PopAxisAlignedClip() }
+    }
+
+    fn mit_format<T>(&self, stil: Stil, f: impl FnOnce(&Format) -> T) -> T {
+        let schluessel = ((stil.groesse * 10.0) as u32, stil.fett, stil.schrift);
+        let mut formate = self.formate.borrow_mut();
+        if !formate.contains_key(&schluessel) {
+            let familie = match stil.schrift {
+                Schrift::Ui => "Segoe UI",
+                Schrift::Mono => "Consolas",
+                Schrift::Symbol => "Segoe Fluent Icons",
+            };
+            unsafe {
+                let format = self
+                    .dwrite
+                    .CreateTextFormat(
+                        &HSTRING::from(familie),
+                        None,
+                        if stil.fett { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        stil.groesse,
+                        &HSTRING::from("de-de"),
+                    )
+                    .expect("Schrift");
+                let auslassung = self.dwrite.CreateEllipsisTrimmingSign(&format).expect("Auslassung");
+                formate.insert(schluessel, Format { format, auslassung });
+            }
+        }
+        let fm = &formate[&schluessel];
+        unsafe {
+            let _ = fm.format.SetTextAlignment(match stil.ausrichtung {
+                Ausrichtung::Links => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Ausrichtung::Mitte => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Ausrichtung::Rechts => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            if stil.umbruch {
+                let _ = fm.format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = fm.format.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                let keins = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 };
+                let _ = fm.format.SetTrimming(&keins, None);
+            } else {
+                let _ = fm.format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fm.format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let kuerzen = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                let _ = fm.format.SetTrimming(&kuerzen, &fm.auslassung);
+            }
+        }
+        f(fm)
+    }
+
+    /// Text in `r`; einzeilig senkrecht mittig und mit "…" gekuerzt.
+    pub fn text(&self, s: &str, r: R, stil: Stil, f: Farbe) {
+        if s.is_empty() || r.w <= 0.0 {
+            return;
+        }
+        let w: Vec<u16> = s.encode_utf16().collect();
+        self.mit_format(stil, |fm| unsafe {
+            self.ctx.DrawText(
+                &w,
+                &fm.format,
+                &r.d2d(),
+                self.pinsel(f),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            )
+        })
+    }
+
+    /// Breite (und bei Umbruch Hoehe) des Textes in DIPs.
+    pub fn mass(&self, s: &str, stil: Stil, max_breite: f32) -> (f32, f32) {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let stil = Stil { ausrichtung: Ausrichtung::Links, ..stil };
+        self.mit_format(stil, |fm| unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&w, &fm.format, max_breite, 100000.0) else {
+                return (0.0, 0.0);
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            (m.widthIncludingTrailingWhitespace, m.height)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+}
+

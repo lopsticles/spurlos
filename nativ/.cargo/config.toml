@@ -1,0 +1,9 @@
+﻿# Abhaengigkeiten liegen eingefroren in `crates/` – gebaut wird ohne Internet.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "crates"
+
+[net]
+offline = true

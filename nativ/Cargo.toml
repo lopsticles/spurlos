@@ -1,0 +1,48 @@
+[package]
+name = "videoeditor"
+version = "0.2.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "VideoEditor"
+path = "src/main.rs"
+
+# Grundsatz: alles selbst bauen ausser FFmpeg. Einzige Crate sind die
+# Beschreibungen der in Windows eingebauten Schnittstellen (von Microsoft,
+# aus den Windows-Metadaten erzeugt). Version fest, Quellen liegen in
+# `crates/` (cargo vendor), gebaut wird ohne Internet.
+[dependencies.windows]
+version = "=0.62.2"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Time",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dependencies.windows-numerics]
+version = "=0.3.1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
