@@ -201,6 +201,7 @@ extern "C" {
     fn ve_audio_empfangen(q: *mut VeQuelleRoh, t: *mut *mut VeTon) -> c_int;
     fn ve_audio_zuruecksetzen(q: *mut VeQuelleRoh);
     fn ve_ton_frei(t: *mut VeTon);
+    fn ve_quelle_nur_ton(q: *mut VeQuelleRoh);
 }
 
 /// Zeit unbekannt (Bruecke liefert dann -1e9)
@@ -301,6 +302,11 @@ impl Quelle {
                 decoder: text(&i.decoder),
             },
         ))
+    }
+
+    /// Bildstrom abschalten (nur Ton lesen). Vor dem ersten `lesen` aufrufen.
+    pub fn nur_ton(&self) {
+        unsafe { ve_quelle_nur_ton(self.0) }
     }
 
     // --- Leser-Faden

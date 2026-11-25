@@ -23,6 +23,7 @@ mod zeitleiste;
 mod player;
 mod ton;
 mod video;
+mod wellenform;
 mod ui;
 
 use std::cell::RefCell;

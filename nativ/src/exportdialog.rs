@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::app::timecode;
 use crate::dateiwahl::{Dateiwahl, Ergebnis};
 use crate::dekoder::Weck;
-use crate::export::{self, Auftrag, Codec, Export, ExportClip, Phase, Qualitaet};
+use crate::export::{self, Auftrag, Codec, Export, ExportClip, ExportTonClip, Phase, Qualitaet};
 use crate::grafik::{Farbe, Stil, R};
 use crate::medien::{fps_text, Art};
 use crate::ui::{self, sym, KnopfArt, Taste, Ui};
@@ -20,6 +20,7 @@ pub enum DialogErgebnis {
 /// Was der Dialog vom Projekt braucht
 pub struct ExportKontext<'a> {
     pub clips: Vec<ExportClip>,
+    pub ton_clips: Vec<ExportTonClip>,
     pub aufloesung: (u32, u32),
     pub fps: f64,
     pub ffmpeg: Option<&'a std::path::Path>,
@@ -72,6 +73,7 @@ impl ExportDialog {
         let (b, h) = k.aufloesung;
         let a = Auftrag {
             clips: k.clips.clone(),
+            ton_clips: k.ton_clips.clone(),
             breite: b & !1,
             hoehe: h & !1,
             fps: k.fps,
@@ -292,6 +294,7 @@ impl ExportDialog {
             let (_, b, h) = aufl[self.aufloesung];
             let a = Auftrag {
                 clips: k.clips.clone(),
+                ton_clips: k.ton_clips.clone(),
                 breite: b,
                 hoehe: h,
                 fps: raten[self.bildrate],

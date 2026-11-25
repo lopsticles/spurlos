@@ -17,6 +17,41 @@ fn r3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
 
+/// Toneinstellungen eines Clips (Video- oder Ton-Clip)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TonEinst {
+    /// 1.0 = unveraendert, 0 .. 2
+    pub lautstaerke: f32,
+    /// Einblenden / Ausblenden in Sekunden
+    pub einblenden: f64,
+    pub ausblenden: f64,
+    /// Ton aus (bei Video-Clips: auch nach dem Abtrennen)
+    pub stumm: bool,
+}
+
+impl Default for TonEinst {
+    fn default() -> Self {
+        TonEinst { lautstaerke: 1.0, einblenden: 0.0, ausblenden: 0.0, stumm: false }
+    }
+}
+
+impl TonEinst {
+    /// Verstaerkung zur Zeit `t` im Clip (0 .. dauer): Lautstaerke mal Blenden
+    pub fn faktor(&self, t: f64, dauer: f64) -> f32 {
+        if self.stumm {
+            return 0.0;
+        }
+        let mut f = self.lautstaerke as f64;
+        if self.einblenden > 0.0 && t < self.einblenden {
+            f *= (t / self.einblenden).clamp(0.0, 1.0);
+        }
+        if self.ausblenden > 0.0 && t > dauer - self.ausblenden {
+            f *= ((dauer - t) / self.ausblenden).clamp(0.0, 1.0);
+        }
+        f as f32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
     pub id: u32,
@@ -24,6 +59,7 @@ pub struct Clip {
     /// Bereich in der Quelle (Sekunden)
     pub ein: f64,
     pub aus: f64,
+    pub ton: TonEinst,
 }
 
 impl Clip {
@@ -32,20 +68,56 @@ impl Clip {
     }
 }
 
+/// Clip auf einer Tonspur: frei platziert (nicht magnetisch)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TonClip {
+    pub id: u32,
+    pub medien_id: u32,
+    pub ein: f64,
+    pub aus: f64,
+    /// Beginn auf der Timeline
+    pub start: f64,
+    /// Tonspur (0 = erste unter dem Video)
+    pub spur: usize,
+    pub ton: TonEinst,
+}
+
+impl TonClip {
+    pub fn dauer(&self) -> f64 {
+        self.aus - self.ein
+    }
+    pub fn ende(&self) -> f64 {
+        self.start + self.dauer()
+    }
+}
+
+/// Hoechstens so viele Tonspuren
+pub const TONSPUREN_MAX: usize = 4;
+
 pub struct Treffer {
     pub index: usize,
     pub clip: Clip,
     pub start: f64,
 }
 
+/// Was Rueckgaengig/Wiederholen sichert
+#[derive(Clone, PartialEq, Default)]
+struct Zustand {
+    clips: Vec<Clip>,
+    ton_clips: Vec<TonClip>,
+}
+
 #[derive(Default)]
 pub struct Projekt {
     pub clips: Vec<Clip>,
-    undo: Vec<Vec<Clip>>,
-    redo: Vec<Vec<Clip>>,
+    pub ton_clips: Vec<TonClip>,
+    undo: Vec<Zustand>,
+    redo: Vec<Zustand>,
     naechste_id: u32,
     /// Steigt bei jeder Aenderung (Player neu aufbauen, Anzeige auffrischen)
     pub version: u64,
+    /// Steigt, wenn sich nur Lautstaerke/Blenden aendern (Player muss nicht neu)
+    pub ton_version: u64,
 }
 
 impl Projekt {
@@ -119,9 +191,20 @@ impl Projekt {
 
     // ------------------------------------------------------------ Rueckgaengig
 
+    fn zustand(&self) -> Zustand {
+        Zustand { clips: self.clips.clone(), ton_clips: self.ton_clips.clone() }
+    }
+
+    fn zustand_setzen(&mut self, z: Zustand) -> Zustand {
+        let alt = self.zustand();
+        self.clips = z.clips;
+        self.ton_clips = z.ton_clips;
+        alt
+    }
+
     /// Zustand VOR einer Aenderung sichern
     pub fn merken(&mut self) {
-        self.undo.push(self.clips.clone());
+        self.undo.push(self.zustand());
         if self.undo.len() > UNDO_MAX {
             self.undo.remove(0);
         }
@@ -130,7 +213,7 @@ impl Projekt {
 
     /// Nach einer Ziehaktion ohne Wirkung: den ueberfluessigen Undo-Schritt entfernen
     pub fn merken_ohne_wirkung_verwerfen(&mut self) {
-        if self.undo.last() == Some(&self.clips) {
+        if self.undo.last() == Some(&self.zustand()) {
             self.undo.pop();
         }
     }
@@ -145,14 +228,16 @@ impl Projekt {
 
     pub fn rueckgaengig(&mut self) {
         if let Some(z) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.clips, z));
+            let alt = self.zustand_setzen(z);
+            self.redo.push(alt);
             self.geaendert();
         }
     }
 
     pub fn wiederholen(&mut self) {
         if let Some(z) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.clips, z));
+            let alt = self.zustand_setzen(z);
+            self.undo.push(alt);
             self.geaendert();
         }
     }
@@ -165,7 +250,7 @@ impl Projekt {
 
     pub fn einfuegen(&mut self, m: &MedienInfo, index: Option<usize>) -> Option<u32> {
         if m.art == Art::Audio {
-            return None; // Tonspuren kommen mit Stufe 3
+            return None; // Ton gehoert auf eine Tonspur (ton_einfuegen)
         }
         self.merken();
         self.naechste_id += 1;
@@ -174,6 +259,7 @@ impl Projekt {
             medien_id: m.id,
             ein: 0.0,
             aus: if m.art == Art::Bild { BILD_DAUER } else { r3(m.dauer) },
+            ton: TonEinst::default(),
         };
         let i = index.unwrap_or(self.clips.len()).min(self.clips.len());
         self.clips.insert(i, c);
@@ -203,7 +289,9 @@ impl Projekt {
         }
         self.merken();
         self.naechste_id += 1;
-        let rechts = Clip { id: self.naechste_id, medien_id: clip.medien_id, ein: schnitt, aus: clip.aus };
+        // Blenden: Einblenden bleibt links, Ausblenden wandert nach rechts
+        let rechts = Clip { id: self.naechste_id, ein: schnitt, ton: TonEinst { einblenden: 0.0, ..clip.ton }, ..clip };
+        self.clips[index].ton.ausblenden = 0.0;
         self.clips[index].aus = schnitt;
         self.clips.insert(index + 1, rechts);
         self.geaendert();
@@ -219,9 +307,10 @@ impl Projekt {
 
     /// Alle Clips einer Quelle entfernen (Medium aus der Bibliothek geloescht)
     pub fn medium_entfernen(&mut self, medien_id: u32) {
-        if self.clips.iter().any(|c| c.medien_id == medien_id) {
+        if self.clips.iter().any(|c| c.medien_id == medien_id) || self.ton_clips.iter().any(|c| c.medien_id == medien_id) {
             self.merken();
             self.clips.retain(|c| c.medien_id != medien_id);
+            self.ton_clips.retain(|c| c.medien_id != medien_id);
             self.geaendert();
         }
     }
@@ -237,6 +326,161 @@ impl Projekt {
         if c.ein != ein || c.aus != aus {
             c.ein = ein;
             c.aus = aus;
+            self.geaendert();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Ton (Stufe 3)
+
+impl Projekt {
+    pub fn ton_clip(&self, id: u32) -> Option<&TonClip> {
+        self.ton_clips.iter().find(|c| c.id == id)
+    }
+
+    /// Lautstaerke/Blenden setzen, ohne `merken()` (Regler: einmal beim Druecken merken).
+    /// Aendert nur `ton_version` - der Player muss nicht neu aufgebaut werden.
+    pub fn ton_setzen(&mut self, id: u32, t: TonEinst) {
+        let ziel = if let Some(i) = self.index(id) {
+            &mut self.clips[i].ton
+        } else if let Some(c) = self.ton_clips.iter_mut().find(|c| c.id == id) {
+            &mut c.ton
+        } else {
+            return;
+        };
+        if *ziel != t {
+            *ziel = t;
+            self.ton_version += 1;
+        }
+    }
+
+    /// Passt `[start, start+dauer)` auf `spur`, ohne andere Clips (ausser `ohne`) zu ueberlappen?
+    pub fn passt(&self, spur: usize, start: f64, dauer: f64, ohne: u32) -> bool {
+        self.ton_clips
+            .iter()
+            .filter(|c| c.spur == spur && c.id != ohne)
+            .all(|c| start + dauer <= c.start + 1e-6 || start >= c.ende() - 1e-6)
+    }
+
+    /// Erste Spur ab `wunsch`, auf der der Bereich frei ist
+    pub fn freie_spur(&self, wunsch: usize, start: f64, dauer: f64, ohne: u32) -> Option<usize> {
+        (wunsch..TONSPUREN_MAX).chain(0..wunsch).find(|&s| self.passt(s, start, dauer, ohne))
+    }
+
+    /// Anzahl der benutzten Tonspuren (fuer die Anzeige)
+    pub fn tonspuren(&self) -> usize {
+        self.ton_clips.iter().map(|c| c.spur + 1).max().unwrap_or(0)
+    }
+
+    /// Ton einer Datei (Musik oder Ton eines Videos) auf eine Tonspur legen
+    pub fn ton_einfuegen(&mut self, m: &MedienInfo, start: f64, spur: usize) -> Option<u32> {
+        if m.audio.is_none() || m.art == Art::Bild {
+            return None;
+        }
+        let dauer = r3(m.dauer);
+        let start = r3(start.max(0.0));
+        let spur = self.freie_spur(spur.min(TONSPUREN_MAX - 1), start, dauer, 0)?;
+        self.merken();
+        self.naechste_id += 1;
+        let c = TonClip { id: self.naechste_id, medien_id: m.id, ein: 0.0, aus: dauer, start, spur, ton: TonEinst::default() };
+        self.ton_clips.push(c);
+        self.geaendert();
+        Some(c.id)
+    }
+
+    /// Ton eines Video-Clips abtrennen: Video wird stumm, der Ton liegt als eigener
+    /// Clip an derselben Stelle auf einer Tonspur. Liefert die ID des Ton-Clips.
+    pub fn ton_abtrennen(&mut self, id: u32, medien: &[MedienInfo]) -> Option<u32> {
+        let i = self.index(id)?;
+        let c = self.clips[i];
+        let m = medien.iter().find(|m| m.id == c.medien_id)?;
+        if c.ton.stumm || m.audio.is_none() || m.art != Art::Video {
+            return None;
+        }
+        let start = self.start(i);
+        let spur = self.freie_spur(0, start, c.dauer(), 0)?;
+        self.merken();
+        self.naechste_id += 1;
+        let t = TonClip { id: self.naechste_id, medien_id: c.medien_id, ein: c.ein, aus: c.aus, start, spur, ton: c.ton };
+        self.ton_clips.push(t);
+        self.clips[i].ton.stumm = true;
+        self.geaendert();
+        Some(t.id)
+    }
+
+    /// Ton-Clip verschieben (ohne `merken()`, der Aufrufer merkt beim Druecken).
+    /// Ueberlappt das Ziel, bleibt der Clip, wo er ist.
+    pub fn ton_verschieben(&mut self, id: u32, start: f64, spur: usize) -> bool {
+        let Some(c) = self.ton_clip(id).copied() else { return false };
+        let start = r3(start.max(0.0));
+        let spur = spur.min(TONSPUREN_MAX - 1);
+        if (c.start == start && c.spur == spur) || !self.passt(spur, start, c.dauer(), id) {
+            return false;
+        }
+        if let Some(t) = self.ton_clips.iter_mut().find(|t| t.id == id) {
+            t.start = start;
+            t.spur = spur;
+        }
+        self.geaendert();
+        true
+    }
+
+    /// Ton-Clip trimmen (ohne `merken()`). Links trimmen haelt das rechte Ende fest.
+    pub fn ton_trimmen(&mut self, id: u32, ein: f64, aus: f64, medien: &[MedienInfo]) {
+        let Some(c) = self.ton_clip(id).copied() else { return };
+        let max = medien.iter().find(|m| m.id == c.medien_id).map_or(c.aus, |m| m.dauer);
+        let mut ein = r3(ein.min(aus - MIN_DAUER).max(0.0));
+        let aus = r3(aus.max(ein + MIN_DAUER).min(max));
+        // Start verschiebt sich mit dem linken Rand, nicht unter 0
+        let mut start = c.start + (ein - c.ein);
+        if start < 0.0 {
+            ein -= start;
+            start = 0.0;
+        }
+        let start = r3(start);
+        if !self.passt(c.spur, start, aus - ein, id) || (c.ein == ein && c.aus == aus) {
+            return;
+        }
+        if let Some(t) = self.ton_clips.iter_mut().find(|t| t.id == id) {
+            t.ein = ein;
+            t.aus = aus;
+            t.start = start;
+        }
+        self.geaendert();
+    }
+
+    /// Ton-Clip bei Timeline-Zeit t teilen. Liefert die ID des rechten Teils.
+    pub fn ton_teilen(&mut self, id: u32, t: f64) -> Option<u32> {
+        let c = self.ton_clip(id).copied()?;
+        let schnitt = r3(c.ein + (t - c.start));
+        if schnitt - c.ein < MIN_DAUER || c.aus - schnitt < MIN_DAUER {
+            return None;
+        }
+        self.merken();
+        self.naechste_id += 1;
+        let rechts = TonClip {
+            id: self.naechste_id,
+            ein: schnitt,
+            start: r3(c.start + (schnitt - c.ein)),
+            ton: TonEinst { einblenden: 0.0, ..c.ton },
+            ..c
+        };
+        if let Some(l) = self.ton_clips.iter_mut().find(|x| x.id == id) {
+            l.aus = schnitt;
+            l.ton.ausblenden = 0.0;
+        }
+        self.ton_clips.push(rechts);
+        self.geaendert();
+        Some(rechts.id)
+    }
+
+    /// Video- oder Ton-Clip loeschen
+    pub fn entfernen(&mut self, id: u32) {
+        if self.index(id).is_some() {
+            self.loeschen(id);
+        } else if self.ton_clip(id).is_some() {
+            self.merken();
+            self.ton_clips.retain(|c| c.id != id);
             self.geaendert();
         }
     }
@@ -363,6 +607,77 @@ mod tests {
         assert!(p.clips.iter().all(|c| c.medien_id != 2));
         p.rueckgaengig();
         assert_eq!(p.clips.len(), n);
+    }
+
+    fn mit_ton(mut x: MedienInfo) -> MedienInfo {
+        x.audio = Some(crate::medien::AudioInfo { codec: "aac".into(), kanaele: 2, abtastrate: 48000 });
+        x
+    }
+
+    #[test]
+    fn ton_abtrennen_verschieben_trimmen_teilen() {
+        let video = mit_ton(m(1, Art::Video, 10.0, false));
+        let musik = mit_ton(m(2, Art::Audio, 30.0, false));
+        let medien = vec![video.clone(), musik.clone()];
+        let mut p = Projekt::default();
+        let v1 = p.einfuegen(&video, None).unwrap();
+        p.einfuegen(&video, None).unwrap();
+
+        // Abtrennen: Video stumm, Ton liegt an derselben Stelle
+        let v2 = p.clips[1].id;
+        let t = p.ton_abtrennen(v2, &medien).unwrap();
+        assert!(p.clips[1].ton.stumm);
+        let tc = *p.ton_clip(t).unwrap();
+        assert_eq!((tc.start, tc.ein, tc.aus, tc.spur), (10.0, 0.0, 10.0, 0));
+        assert_eq!(p.ton_abtrennen(v2, &medien), None, "schon abgetrennt");
+
+        // Musik: Spur 0 ist ab 10 s belegt -> passt bei 5 s nur auf Spur 1
+        let mu = p.ton_einfuegen(&musik, 5.0, 0).unwrap();
+        assert_eq!(p.ton_clip(mu).unwrap().spur, 1);
+        assert_eq!(p.tonspuren(), 2);
+
+        // Verschieben: ueberlappt -> bleibt; frei -> bewegt
+        assert!(!p.ton_verschieben(t, 12.0, 1));
+        assert!(p.ton_verschieben(t, 40.0, 1));
+        assert_eq!(p.ton_clip(t).unwrap().start, 40.0);
+
+        // Links trimmen haelt das rechte Ende fest
+        p.ton_trimmen(mu, 2.0, 30.0, &medien);
+        let c = p.ton_clip(mu).unwrap();
+        assert_eq!((c.ein, c.start, c.ende()), (2.0, 7.0, 35.0));
+
+        // Teilen
+        let r = p.ton_teilen(mu, 20.0).unwrap();
+        assert_eq!(p.ton_clip(mu).unwrap().aus, 15.0);
+        let rc = p.ton_clip(r).unwrap();
+        assert_eq!((rc.ein, rc.start), (15.0, 20.0));
+
+        // Rueckgaengig nimmt Tonspuren mit
+        p.rueckgaengig(); // Teilen
+        p.rueckgaengig(); // Einfuegen Musik (Trimmen/Verschieben ohne merken)
+        assert!(p.ton_clip(mu).is_none());
+        p.rueckgaengig(); // Abtrennen
+        assert!(p.ton_clips.is_empty() && !p.clips[1].ton.stumm);
+        let _ = v1;
+    }
+
+    #[test]
+    fn lautstaerke_und_blenden() {
+        let t = TonEinst { lautstaerke: 0.5, einblenden: 2.0, ausblenden: 1.0, stumm: false };
+        assert_eq!(t.faktor(0.0, 10.0), 0.0);
+        assert!((t.faktor(1.0, 10.0) - 0.25).abs() < 1e-6);
+        assert!((t.faktor(5.0, 10.0) - 0.5).abs() < 1e-6);
+        assert!((t.faktor(9.5, 10.0) - 0.25).abs() < 1e-6);
+        assert_eq!(TonEinst { stumm: true, ..t }.faktor(5.0, 10.0), 0.0);
+        // Regler aendern nur ton_version
+        let video = mit_ton(m(1, Art::Video, 10.0, false));
+        let mut p = Projekt::default();
+        let id = p.einfuegen(&video, None).unwrap();
+        let v = p.version;
+        p.ton_setzen(id, t);
+        assert_eq!(p.version, v);
+        assert_eq!(p.ton_version, 1);
+        assert_eq!(p.clip(id).map(|c| c.ton), Some(t));
     }
 
     #[test]

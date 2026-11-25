@@ -6,13 +6,17 @@
 use crate::filmstreifen::Filmstreifen;
 use crate::grafik::{Farbe, Stil, R};
 use crate::medien::MedienInfo;
-use crate::projekt::Projekt;
+use crate::projekt::{Projekt, TONSPUREN_MAX};
+use crate::wellenform::{Wellenform, PRO_SEKUNDE};
 use crate::ui::{self, sym, KnopfArt, Ui};
 
 /// Linker Rand vor 0 s
 const X0: f32 = 16.0;
 const LINEAL_H: f32 = 24.0;
 const SPUR_H: f32 = 64.0;
+/// Hoehe einer Tonspur und Abstand
+const TON_H: f32 = 40.0;
+const TON_ABSTAND: f32 = 4.0;
 /// Fangbereich der Kanten und des Kopfes (DIP)
 const FANG: f32 = 8.0;
 const PPS_MIN: f32 = 0.5;
@@ -22,6 +26,8 @@ enum Ziehen {
     Kopf,
     Trim { id: u32, links: bool, ein0: f64, aus0: f64, x0: f32 },
     Clip { id: u32, x0: f32, bewegt: bool },
+    TonClip { id: u32, x0: f32, start0: f64, bewegt: bool },
+    TonTrim { id: u32, links: bool, ein0: f64, aus0: f64, x0: f32 },
     Zoom,
 }
 
@@ -40,6 +46,7 @@ pub struct Kontext<'a> {
     pub projekt: &'a mut Projekt,
     pub medien: &'a [MedienInfo],
     pub film: &'a Filmstreifen,
+    pub wellen: &'a Wellenform,
     pub kopf: f64,
     pub fps: f64,
     pub laeuft: bool,
@@ -55,11 +62,14 @@ pub struct Zeitleiste {
     ziehen: Option<Ziehen>,
     /// Innenbereich des letzten Bildes (fuer Einfuegen von aussen, Anpassen)
     koerper: R,
+    /// Oberkante der ersten Tonspur und Zahl der gezeigten Tonspuren
+    ton_y: f32,
+    ton_n: usize,
 }
 
 impl Default for Zeitleiste {
     fn default() -> Self {
-        Zeitleiste { pps: 40.0, scroll: 0.0, auswahl: None, ziehen: None, koerper: R::default() }
+        Zeitleiste { pps: 40.0, scroll: 0.0, auswahl: None, ziehen: None, koerper: R::default(), ton_y: 0.0, ton_n: 1 }
     }
 }
 
@@ -79,6 +89,39 @@ impl Zeitleiste {
     /// Liegt der Punkt ueber der Spur (fuer Ziehen aus dem Medienbereich)?
     pub fn ueber(&self, p: (f32, f32)) -> bool {
         self.koerper.enthaelt(p)
+    }
+
+    /// Zieht oder trimmt gerade einen Ton-Clip? Dann bleiben Panelhoehe und Spurzahl
+    /// stehen, sonst rutschen die Spuren unter der Maus weg.
+    fn zieht_ton(&self) -> bool {
+        matches!(self.ziehen, Some(Ziehen::TonClip { .. }) | Some(Ziehen::TonTrim { .. }))
+    }
+
+    /// Benoetigte Hoehe des Panels (Hauptspur + gezeigte Tonspuren)
+    pub fn hoehe(&self, p: &Projekt) -> f32 {
+        let n = if self.zieht_ton() { self.ton_n } else { (p.tonspuren() + 1).min(TONSPUREN_MAX) };
+        34.0 + 2.0 + LINEAL_H + 8.0 + SPUR_H + 8.0 + n as f32 * (TON_H + TON_ABSTAND) + 26.0
+    }
+
+    fn ton_r(&self, spur: usize) -> R {
+        R::neu(self.koerper.x, self.ton_y + spur as f32 * (TON_H + TON_ABSTAND), self.koerper.w, TON_H)
+    }
+
+    /// Tonspur unter dem Punkt (nur gezeigte Spuren)
+    fn spur_bei(&self, y: f32) -> Option<usize> {
+        (0..self.ton_n).find(|&s| {
+            let r = self.ton_r(s);
+            y >= r.y - TON_ABSTAND / 2.0 && y < r.unten() + TON_ABSTAND / 2.0
+        })
+    }
+
+    /// Ziel beim Hineinziehen von aussen: liegt der Punkt ueber einer Tonspur,
+    /// dann (Zeit, Spur)
+    pub fn ton_ziel(&self, m: (f32, f32)) -> Option<(f64, usize)> {
+        if !self.koerper.enthaelt(m) {
+            return None;
+        }
+        self.spur_bei(m.1).map(|s| (self.t(m.0), s))
     }
 
     /// Einfuegestelle (Index) fuer die Maus-x
@@ -123,7 +166,7 @@ impl Zeitleiste {
         g.flaeche(r, ui::PANEL);
         let (kopfzeile, koerper) = r.oben_ab(34.0);
         self.koerper = koerper.innen_xy(0.0, 2.0);
-        if self.auswahl.is_some_and(|id| k.projekt.index(id).is_none()) {
+        if self.auswahl.is_some_and(|id| k.projekt.index(id).is_none() && k.projekt.ton_clip(id).is_none()) {
             self.auswahl = None;
         }
         self.kopfzeile(ui, kopfzeile, &mut k);
@@ -148,9 +191,34 @@ impl Zeitleiste {
 
         let lineal = R::neu(self.koerper.x, self.koerper.y, self.koerper.w, LINEAL_H);
         let spur = R::neu(self.koerper.x, lineal.unten() + 8.0, self.koerper.w, SPUR_H);
+        self.ton_y = spur.unten() + 8.0;
+        if !self.zieht_ton() {
+            self.ton_n = (p.tonspuren() + 1).min(TONSPUREN_MAX);
+        }
+        let wellen = k.wellen;
 
         // --- Maus druecken
+        let mut ton_getroffen = false;
         if ui.gedrueckt_in(self.koerper) {
+            let m = ui.e.maus;
+            for c in p.ton_clips.clone().iter() {
+                let cr = self.ton_clip_r(c);
+                if cr.enthaelt(m) {
+                    ton_getroffen = true;
+                    aktionen.push(Aktion::Fokus);
+                    self.auswahl = Some(c.id);
+                    p.merken();
+                    let griff = if cr.w > 3.0 * FANG { FANG } else { cr.w / 4.0 };
+                    self.ziehen = Some(if m.0 < cr.x + griff || m.0 > cr.rechts() - griff {
+                        Ziehen::TonTrim { id: c.id, links: m.0 < cr.x + griff, ein0: c.ein, aus0: c.aus, x0: m.0 }
+                    } else {
+                        Ziehen::TonClip { id: c.id, x0: m.0, start0: c.start, bewegt: false }
+                    });
+                    break;
+                }
+            }
+        }
+        if ui.gedrueckt_in(self.koerper) && !ton_getroffen {
             aktionen.push(Aktion::Fokus);
             let m = ui.e.maus;
             let mut treffer = None;
@@ -233,6 +301,49 @@ impl Zeitleiste {
                     self.ziehen = Some(Ziehen::Clip { id, x0, bewegt });
                 }
             }
+            Some(Ziehen::TonClip { id, x0, start0, bewegt }) => {
+                let bewegt = bewegt || (mx - x0).abs() >= 4.0 || self.spur_bei(ui.e.maus.1).is_some_and(|s| Some(s) != p.ton_clip(id).map(|c| c.spur));
+                if bewegt {
+                    let mut start = (start0 + ((mx - x0) / self.pps) as f64).max(0.0);
+                    // am Kopf und an 0 einrasten
+                    if ((start - k.kopf).abs() as f32) * self.pps < FANG {
+                        start = k.kopf;
+                    }
+                    if (start as f32) * self.pps < FANG {
+                        start = 0.0;
+                    }
+                    let spur = self.spur_bei(ui.e.maus.1).or_else(|| p.ton_clip(id).map(|c| c.spur)).unwrap_or(0);
+                    if !p.ton_verschieben(id, start, spur) {
+                        // auf der Wunschspur belegt: wenigstens zeitlich mitgehen
+                        if let Some(alt) = p.ton_clip(id).map(|c| c.spur) {
+                            p.ton_verschieben(id, start, alt);
+                        }
+                    }
+                }
+                if ende {
+                    p.merken_ohne_wirkung_verwerfen();
+                } else {
+                    self.ziehen = Some(Ziehen::TonClip { id, x0, start0, bewegt });
+                }
+            }
+            Some(Ziehen::TonTrim { id, links, ein0, aus0, x0 }) => {
+                let dt = ((mx - x0) / self.pps) as f64;
+                if links {
+                    p.ton_trimmen(id, ein0 + dt, aus0, medien);
+                } else if let Some(c) = p.ton_clip(id).copied() {
+                    let mut aus = aus0 + dt;
+                    let kante = c.start + (aus - c.ein);
+                    if ((kante - k.kopf).abs() as f32) * self.pps < FANG {
+                        aus = k.kopf - c.start + c.ein;
+                    }
+                    p.ton_trimmen(id, c.ein, aus, medien);
+                }
+                if ende {
+                    p.merken_ohne_wirkung_verwerfen();
+                } else {
+                    self.ziehen = Some(Ziehen::TonTrim { id, links, ein0, aus0, x0 });
+                }
+            }
             Some(Ziehen::Zoom) if !ende => self.ziehen = Some(Ziehen::Zoom),
             _ => {}
         }
@@ -260,12 +371,13 @@ impl Zeitleiste {
             if cr.rechts() < self.koerper.x || cr.x > self.koerper.rechts() {
                 continue;
             }
-            self.clip_zeichnen(ui, cr, c, medien, film, 1.0);
+            self.clip_zeichnen(ui, cr, c, medien, film, wellen, 1.0);
         }
         // Einfuegemarke (Clip verschieben oder Medium von aussen)
+        let ueber_ton = k.von_aussen.is_some_and(|x| self.ton_ziel((x, ui.e.maus.1)).is_some());
         let marke_x = match (&gezogen, k.von_aussen) {
             (Some(_), _) => Some(mx),
-            (None, Some(x)) => Some(x),
+            (None, Some(x)) if !ueber_ton => Some(x),
             _ => None,
         };
         if let Some(x) = marke_x {
@@ -274,7 +386,30 @@ impl Zeitleiste {
             g.rund(R::neu(mx - 1.5, spur.y - 4.0, 3.0, spur.h + 8.0), 1.5, ui::AKZENT);
         }
         if let Some((c, cr)) = gezogen {
-            self.clip_zeichnen(ui, cr, &c, medien, film, 0.85);
+            self.clip_zeichnen(ui, cr, &c, medien, film, wellen, 0.85);
+        }
+
+        // Tonspuren
+        for s in 0..self.ton_n {
+            let r = self.ton_r(s);
+            g.rund(r, 6.0, ui::PANEL_2.alpha(0.35));
+        }
+        if p.ton_clips.is_empty() {
+            let r = self.ton_r(0);
+            g.text("Tonspur – Musik oder abgetrennten Ton hierher ziehen", r, Stil::ui(11.0).mitte(), ui::LEISE.alpha(0.7));
+        }
+        for c in &p.ton_clips {
+            let cr = self.ton_clip_r(c);
+            if cr.rechts() < self.koerper.x || cr.x > self.koerper.rechts() {
+                continue;
+            }
+            self.ton_clip_zeichnen(ui, cr, c, medien, wellen);
+        }
+        // Einfuegemarke fuer Ton von aussen
+        if let Some((t, s)) = k.von_aussen.and_then(|x| self.ton_ziel((x, ui.e.maus.1))) {
+            let r = self.ton_r(s);
+            let x = self.x(t);
+            g.rund(R::neu(x - 1.5, r.y - 2.0, 3.0, r.h + 4.0), 1.5, ui::AKZENT);
         }
         // Abspielkopf
         let kx = self.x(k.kopf);
@@ -340,9 +475,14 @@ impl Zeitleiste {
             }
         }
         if knopf(&mut x, sym::SCHNEIDEN, n > 0) {
-            if let Some(id) = p.teilen(kopf) {
-                self.auswahl = Some(id);
-            }
+            self.teilen(p, kopf);
+        }
+        // Ton des gewaehlten Video-Clips abtrennen
+        let abtrennbar = self.auswahl.and_then(|id| p.clip(id)).is_some_and(|c| {
+            !c.ton.stumm && k.medien.iter().any(|m| m.id == c.medien_id && m.audio.is_some() && m.art == crate::medien::Art::Video)
+        });
+        if knopf(&mut x, sym::TON_ABTRENNEN, abtrennbar) {
+            self.ton_abtrennen(p, k.medien);
         }
         x -= 8.0;
         if knopf(&mut x, sym::WIEDERHOLEN, p.kann_wiederholen()) {
@@ -353,14 +493,82 @@ impl Zeitleiste {
         }
     }
 
-    /// Ausgewaehlten Clip loeschen, Auswahl rueckt nach
-    pub fn loeschen(&mut self, p: &mut Projekt, id: u32) {
-        let Some(i) = p.index(id) else { return };
-        p.loeschen(id);
-        self.auswahl = p.clips.get(i.min(p.clips.len().saturating_sub(1))).map(|c| c.id);
+    fn ton_clip_r(&self, c: &crate::projekt::TonClip) -> R {
+        let r = self.ton_r(c.spur);
+        R::neu(self.x(c.start), r.y, (c.dauer() as f32 * self.pps).max(3.0), r.h)
     }
 
-    fn clip_zeichnen(&self, ui: &Ui, cr: R, c: &crate::projekt::Clip, medien: &[MedienInfo], film: &Filmstreifen, deckkraft: f32) {
+    fn ton_clip_zeichnen(&self, ui: &Ui, cr: R, c: &crate::projekt::TonClip, medien: &[MedienInfo], wellen: &Wellenform) {
+        let g = ui.g;
+        let farbe = if c.ton.stumm { Farbe::hex(0x2a2f37) } else { Farbe::hex(0x1e3550) };
+        g.rund(cr, 6.0, farbe);
+        let sicht = R::neu(cr.x.max(self.koerper.x), cr.y, (cr.rechts().min(self.koerper.rechts()) - cr.x.max(self.koerper.x)).max(0.0), cr.h);
+        if let Some(w) = wellen.werte(c.medien_id) {
+            g.clip(sicht);
+            welle_zeichnen(ui, cr.innen_xy(2.0, 4.0), sicht, &w, c.ein, c.aus, c.ton, Farbe::hex(0x6fb3ff).alpha(if c.ton.stumm { 0.3 } else { 0.85 }));
+            g.clip_ende();
+        }
+        // Blenden als Rampen andeuten
+        let dauer = c.dauer() as f32;
+        for (b, links) in [(c.ton.einblenden as f32, true), (c.ton.ausblenden as f32, false)] {
+            if b > 0.0 && dauer > 0.0 {
+                let bw = (b / dauer * cr.w).min(cr.w);
+                let (a, z) = if links { ((cr.x, cr.unten()), (cr.x + bw, cr.y)) } else { ((cr.rechts() - bw, cr.y), (cr.rechts(), cr.unten())) };
+                g.linie(a, z, ui::WARN.alpha(0.9), 1.5);
+            }
+        }
+        if cr.w > 30.0 {
+            let m = medien.iter().find(|m| m.id == c.medien_id);
+            let laut = if c.ton.stumm { " · stumm".to_string() } else if (c.ton.lautstaerke - 1.0).abs() > 0.005 { format!(" · {:.0} %", c.ton.lautstaerke * 100.0) } else { String::new() };
+            let text = format!("{} · {}{laut}", m.map_or("?", |m| m.name.as_str()), dauer_text(c.dauer()));
+            let (tw, _) = g.mass(&text, Stil::ui(10.0), 1000.0);
+            let schild = R::neu(cr.x + 4.0, cr.y + 3.0, (tw + 10.0).min(cr.w - 8.0), 14.0);
+            g.rund(schild, 3.0, Farbe::hex(0x000000).alpha(0.6));
+            g.text(&text, schild.innen_xy(5.0, 0.0), Stil::ui(10.0), ui::TEXT);
+        }
+        if self.auswahl == Some(c.id) {
+            g.rund_rahmen(cr, 6.0, ui::AKZENT, 2.0);
+            if cr.w > 3.0 * FANG {
+                for gx in [cr.x + 3.0, cr.rechts() - 6.0] {
+                    g.rund(R::neu(gx, cr.y + cr.h / 2.0 - 8.0, 3.0, 16.0), 1.5, ui::AKZENT);
+                }
+            }
+        } else if ui.ueber(cr) && self.ziehen.is_none() {
+            g.rund_rahmen(cr, 6.0, ui::LEISE.alpha(0.6), 1.0);
+        }
+    }
+
+    /// Ausgewaehlten Clip loeschen, Auswahl rueckt nach
+    pub fn loeschen(&mut self, p: &mut Projekt, id: u32) {
+        if let Some(i) = p.index(id) {
+            p.loeschen(id);
+            self.auswahl = p.clips.get(i.min(p.clips.len().saturating_sub(1))).map(|c| c.id);
+        } else {
+            p.entfernen(id);
+            self.auswahl = None;
+        }
+    }
+
+    /// S: gewaehlten Ton-Clip am Kopf teilen, sonst die Hauptspur
+    pub fn teilen(&mut self, p: &mut Projekt, kopf: f64) {
+        let ton = self.auswahl.and_then(|id| p.ton_clip(id).copied()).filter(|c| c.start < kopf && c.ende() > kopf);
+        let neu = match ton {
+            Some(c) => p.ton_teilen(c.id, kopf),
+            None => p.teilen(kopf),
+        };
+        if neu.is_some() {
+            self.auswahl = neu;
+        }
+    }
+
+    /// Ton des gewaehlten Video-Clips auf eine Tonspur legen
+    pub fn ton_abtrennen(&mut self, p: &mut Projekt, medien: &[MedienInfo]) {
+        if let Some(t) = self.auswahl.and_then(|id| p.ton_abtrennen(id, medien)) {
+            self.auswahl = Some(t);
+        }
+    }
+
+    fn clip_zeichnen(&self, ui: &Ui, cr: R, c: &crate::projekt::Clip, medien: &[MedienInfo], film: &Filmstreifen, wellen: &Wellenform, deckkraft: f32) {
         let g = ui.g;
         let m = medien.iter().find(|m| m.id == c.medien_id);
         g.rund(cr, 6.0, Farbe::hex(0x1f3b3a).alpha(deckkraft));
@@ -383,9 +591,22 @@ impl Zeitleiste {
                 g.clip_ende();
             }
         }
+        // Ton des Clips als Leiste unten (abgetrennt/stumm: Hinweis statt Welle)
+        if m.is_some_and(|m| m.audio.is_some()) && sicht.w > 0.0 {
+            let leiste = R::neu(cr.x + 1.0, cr.unten() - 18.0, cr.w - 2.0, 14.0);
+            g.clip(R::neu(sicht.x, leiste.y, sicht.w, leiste.h));
+            g.flaeche(leiste, Farbe::hex(0x000000).alpha(0.55));
+            if c.ton.stumm {
+                g.text("Ton aus", leiste.innen_xy(6.0, 0.0), Stil::ui(9.5), ui::LEISE);
+            } else if let Some(w) = wellen.werte(c.medien_id) {
+                welle_zeichnen(ui, leiste, sicht, &w, c.ein, c.aus, c.ton, ui::AKZENT.alpha(0.8));
+            }
+            g.clip_ende();
+        }
         // Name + Dauer
         if cr.w > 30.0 {
-            let text = format!("{} · {}", m.map_or("?", |m| m.name.as_str()), dauer_text(c.dauer()));
+            let laut = if !c.ton.stumm && (c.ton.lautstaerke - 1.0).abs() > 0.005 { format!(" · {:.0} %", c.ton.lautstaerke * 100.0) } else { String::new() };
+            let text = format!("{} · {}{laut}", m.map_or("?", |m| m.name.as_str()), dauer_text(c.dauer()));
             let (tw, _) = g.mass(&text, Stil::ui(10.5), 1000.0);
             let schild = R::neu(cr.x + 4.0, cr.y + 4.0, (tw + 10.0).min(cr.w - 8.0), 16.0);
             g.rund(schild, 3.0, Farbe::hex(0x000000).alpha(0.65));
@@ -461,5 +682,33 @@ mod tests {
         assert_eq!(dauer_text(65.25), "1:05,2");
         assert_eq!(lineal_text(90.0, 10.0), "1:30");
         assert_eq!(lineal_text(1.5, 0.5), "0:01.5");
+    }
+}
+
+/// Wellenform (Spitzenwerte je 10 ms) fuer den Quellbereich `ein..aus` in `r`,
+/// nur der sichtbare Teil. Hoehe folgt Lautstaerke und Blenden.
+#[allow(clippy::too_many_arguments)]
+fn welle_zeichnen(ui: &Ui, r: R, sicht: R, werte: &[u8], ein: f64, aus: f64, ton: crate::projekt::TonEinst, farbe: Farbe) {
+    let dauer = aus - ein;
+    if dauer <= 0.0 || r.w <= 0.0 || werte.is_empty() {
+        return;
+    }
+    let form = crate::projekt::TonEinst { stumm: false, ..ton };
+    let schritt = 2.0f32;
+    let mitte = r.y + r.h / 2.0;
+    let mut x = r.x.max(sicht.x).floor();
+    let x1 = r.rechts().min(sicht.rechts());
+    while x < x1 {
+        let ta = ein + ((x - r.x) / r.w) as f64 * dauer;
+        let tb = ein + ((x + schritt - r.x) / r.w) as f64 * dauer;
+        let ia = (ta * PRO_SEKUNDE) as usize;
+        let ib = ((tb * PRO_SEKUNDE).ceil() as usize).max(ia + 1).min(werte.len());
+        if ia >= werte.len() {
+            break;
+        }
+        let v = werte[ia..ib].iter().copied().max().unwrap_or(0) as f32 / 255.0;
+        let h = ((v * form.faktor(ta - ein, dauer)).min(1.0) * r.h / 2.0).max(0.5);
+        ui.g.flaeche(R::neu(x, mitte - h, schritt - 0.6, 2.0 * h), farbe);
+        x += schritt;
     }
 }

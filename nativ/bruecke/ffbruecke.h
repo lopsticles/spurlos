@@ -102,6 +102,8 @@ int ve_audio_senden(VeQuelle *q, void *paket);
 int ve_audio_empfangen(VeQuelle *q, VeTon **ton);
 void ve_audio_zuruecksetzen(VeQuelle *q);
 void ve_ton_frei(VeTon *t);
+/* Bildstrom abschalten (Ton-Clips, Wellenform). Nur vor dem ersten Lesen aufrufen. */
+void ve_quelle_nur_ton(VeQuelle *q);
 
 /* Vorschaubilder (Filmstreifen): Software-Dekoder, nur Schluesselbilder.
  * bild: Schluesselbild an/vor `sek` als BGRA breite x hoehe (Zeilen ohne Luecke). 0 = ok. */

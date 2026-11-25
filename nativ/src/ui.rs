@@ -44,6 +44,9 @@ pub mod sym {
     pub const ZOOM_AUS: &str = "\u{E71F}";
     pub const ZOOM_EIN: &str = "\u{E8A3}";
     pub const ANPASSEN: &str = "\u{E9A6}";
+    pub const TON_ABTRENNEN: &str = "\u{E8D6}";
+    pub const LAUT: &str = "\u{E767}";
+    pub const STUMM: &str = "\u{E74F}";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +170,32 @@ impl<'a> Ui<'a> {
         aktiv && self.klick(r)
     }
 
+    /// Schieberegler (waagerecht). Liefert beim Ziehen den neuen Wert und ob das
+    /// Ziehen gerade beginnt / endet (fuer Rueckgaengig: einmal beim Beginn merken).
+    pub fn regler(&self, r: R, wert: f32, min: f32, max: f32) -> Option<(f32, ReglerPhase)> {
+        let bahn = r.innen_xy(6.0, 0.0);
+        let anteil = ((wert - min) / (max - min)).clamp(0.0, 1.0);
+        let my = r.y + r.h / 2.0;
+        let gezogen = !self.gesperrt && r.enthaelt(self.e.druck) && (self.e.links_unten || self.e.losgelassen);
+        let aktiv = gezogen || self.ueber(r);
+        self.g.rund(R::neu(bahn.x, my - 2.0, bahn.w, 4.0), 2.0, RAND);
+        self.g.rund(R::neu(bahn.x, my - 2.0, bahn.w * anteil, 4.0), 2.0, AKZENT_2);
+        let kx = bahn.x + bahn.w * anteil;
+        self.g.rund(R::neu(kx - 7.0, my - 7.0, 14.0, 14.0), 7.0, if aktiv { TEXT } else { AKZENT });
+        if !gezogen {
+            return None;
+        }
+        let neu = min + ((self.e.maus.0 - bahn.x) / bahn.w.max(1.0)).clamp(0.0, 1.0) * (max - min);
+        let phase = if self.e.gedrueckt {
+            ReglerPhase::Start
+        } else if self.e.losgelassen {
+            ReglerPhase::Ende
+        } else {
+            ReglerPhase::Ziehen
+        };
+        Some((neu, phase))
+    }
+
     pub fn knopf_breite(&self, symbol: bool, text: &str) -> f32 {
         let (w, _) = self.g.mass(text, Stil::ui(13.0).fett(), 1000.0);
         w + 20.0 + if symbol { 20.0 } else { 0.0 }
@@ -192,4 +221,11 @@ pub enum KnopfArt {
     Normal,
     Primaer,
     Flach,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReglerPhase {
+    Start,
+    Ziehen,
+    Ende,
 }

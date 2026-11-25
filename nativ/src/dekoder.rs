@@ -121,6 +121,8 @@ struct Suche {
 
 pub struct DekGeteilt {
     pfad: PathBuf,
+    /// Nur Ton lesen (Ton-Clips): Bildstrom wird gar nicht gelesen
+    nur_ton: bool,
     quelle: OnceLock<Quelle>,
     info: OnceLock<QuellInfo>,
     /// Datei liess sich nicht oeffnen
@@ -187,10 +189,11 @@ pub struct Dekodierer {
 
 impl Dekodierer {
     /// Oeffnet die Datei im Hintergrund und sucht bildgenau auf `ziel`.
-    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
+    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, nur_ton: bool, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
         let ziel = ziel.clamp(0.0, (dauer - 0.001).max(0.0));
         let g = Arc::new(DekGeteilt {
             pfad,
+            nur_ton,
             quelle: OnceLock::new(),
             info: OnceLock::new(),
             fehler: OnceLock::new(),
@@ -270,8 +273,13 @@ impl Drop for Dekodierer {
 
 fn leser(g: Arc<DekGeteilt>) {
     // Erst mit GPU-Dekodierung, notfalls ohne
-    match Quelle::oeffnen(&g.pfad, 2).or_else(|_| Quelle::oeffnen(&g.pfad, 0)) {
+    // Nur Ton: kein GPU-Geraet noetig
+    let hw = if g.nur_ton { 0 } else { 2 };
+    match Quelle::oeffnen(&g.pfad, hw).or_else(|_| Quelle::oeffnen(&g.pfad, 0)) {
         Ok((q, i)) => {
+            if g.nur_ton {
+                q.nur_ton();
+            }
             let _ = g.info.set(i);
             let _ = g.quelle.set(q);
         }
@@ -285,7 +293,7 @@ fn leser(g: Arc<DekGeteilt>) {
     }
     (g.weck)();
     let Some(info) = g.info() else { return };
-    let (hat_video, hat_audio) = (info.hat_video, info.hat_audio);
+    let (hat_video, hat_audio) = (info.hat_video && !g.nur_ton, info.hat_audio);
     let mut serie = 0u64;
     let mut ende = false;
     while !g.stopp.load(Acquire) {
@@ -361,7 +369,7 @@ impl Dekoderlauf {
 }
 
 fn bild_dekoder(g: Arc<DekGeteilt>) {
-    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_video) {
+    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_video) || g.nur_ton {
         return;
     }
     let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };

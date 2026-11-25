@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dateiwahl::{Dateiwahl, Ergebnis};
-use crate::export::ExportClip;
+use crate::export::{ExportClip, ExportTonClip};
 use crate::exportdialog::{DialogErgebnis, ExportDialog, ExportKontext};
 use crate::filmstreifen::Filmstreifen;
+use crate::wellenform::Wellenform;
 use crate::grafik::{Farbe, Grafik, Stil, R};
 use crate::medien::{self, Art, Bibliothek, MedienInfo};
-use crate::player::{Player, Segment};
+use crate::player::{Player, Segment, TonAbschnitt};
+use crate::projekt::TonEinst;
 use crate::projekt::Projekt;
-use crate::ui::{self, sym, KnopfArt, Taste, Ui};
+use crate::ui::{self, sym, KnopfArt, ReglerPhase, Taste, Ui};
 use crate::zeitleiste::{Aktion, Kontext, Zeitleiste};
 
 pub enum Nachricht {
@@ -77,11 +79,14 @@ pub struct App {
     projekt: Projekt,
     zl: Zeitleiste,
     film: Filmstreifen,
+    wellen: Wellenform,
     /// Position auf der Timeline
     kopf: f64,
     modus: Modus,
     fokus: Bereich,
     medien_ziehen: Option<MedienZiehen>,
+    /// Stand der Toneinstellungen, die der Player schon hat
+    ton_version: u64,
     /// Trimmen: (Medium, Quellzeit der Schnittkante)
     trim: Option<(u32, f64)>,
     /// Entfernte Medien: GPU-Bilder beim naechsten Zeichnen freigeben
@@ -100,6 +105,7 @@ pub struct App {
     pub test_abspielen: bool,
     /// Nur Test: alle Medien an die Timeline haengen und die Timeline zeigen
     pub test_timeline: bool,
+    test_timeline_fertig: bool,
     test_gemeldet: bool,
 }
 
@@ -117,6 +123,7 @@ impl App {
             fehler: Vec::new(),
             medien_scroll: 0.0,
             film: Filmstreifen::neu(weck.clone()),
+            wellen: Wellenform::neu(weck.clone()),
             weck,
             ffmpeg_version,
             ffmpeg,
@@ -130,6 +137,7 @@ impl App {
             fokus: Bereich::Medien,
             medien_ziehen: None,
             trim: None,
+            ton_version: 0,
             vergessen: Vec::new(),
             player: None,
             belegung: None,
@@ -139,6 +147,7 @@ impl App {
             braucht_bilder: false,
             test_abspielen: false,
             test_timeline: false,
+            test_timeline_fertig: false,
             test_gemeldet: false,
         }
     }
@@ -199,6 +208,7 @@ impl App {
                 Nachricht::Fertig(pfad, Ok(m)) => {
                     self.offen.retain(|p| *p != pfad);
                     self.film.anfordern(&m);
+                    self.wellen.anfordern(&m);
                     self.bib.medien.push(m);
                     self.bib.medien.sort_by_key(|m| m.id);
                 }
@@ -212,15 +222,28 @@ impl App {
         if self.auswahl.is_none() {
             self.auswahl = self.bib.medien.first().map(|m| m.id);
         }
-        if self.test_timeline && self.offen.is_empty() && !self.bib.medien.is_empty() && self.projekt.clips.is_empty() {
+        if self.test_timeline && !self.test_timeline_fertig && self.offen.is_empty() && !self.bib.medien.is_empty() {
+            self.test_timeline_fertig = true;
             for m in self.bib.medien.clone() {
-                self.projekt.einfuegen(&m, None);
+                if m.art == Art::Audio {
+                    // Test: Musik ab 1 s auf die erste freie Tonspur
+                    self.projekt.ton_einfuegen(&m, 1.0, 0);
+                } else {
+                    self.projekt.einfuegen(&m, None);
+                }
+            }
+            // Test: Ton des ersten Clips abtrennen
+            if std::env::var("VIDEOEDITOR_TESTABTRENNEN").is_ok() {
+                if let Some(c) = self.projekt.clips.first().copied() {
+                    let medien = self.bib.medien.clone();
+                    self.projekt.ton_abtrennen(c.id, &medien);
+                }
             }
             // Test: jeden Clip in n Teile schneiden (viele Uebergaenge)
             let teile = std::env::var("VIDEOEDITOR_TESTTIMELINE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
             for c in self.projekt.clips.clone() {
                 let start = self.projekt.index(c.id).map_or(0.0, |i| self.projekt.start(i));
-                for j in 1..teile {
+                for j in 1..teile.max(1) {
                     self.projekt.teilen(start + c.dauer() * j as f64 / teile as f64);
                 }
             }
@@ -248,8 +271,9 @@ impl App {
         self.bib.medien.iter().find(|m| m.id == id)
     }
 
-    fn segment_fuer(m: &MedienInfo, ein: f64, aus: f64, start: f64) -> Segment {
+    fn segment_fuer(m: &MedienInfo, ein: f64, aus: f64, start: f64, ton: TonEinst) -> Segment {
         Segment {
+            ton,
             pfad: m.pfad.clone(),
             quell_dauer: m.dauer,
             ein,
@@ -297,21 +321,31 @@ impl App {
             self.test_gemeldet = false;
             let neu = match soll {
                 Some(Belegung::Quelle(id)) | Some(Belegung::Trim(id)) => self.medium(id).map(|m| {
-                    let seg = Self::segment_fuer(m, 0.0, m.dauer.max(0.04), 0.0);
+                    let seg = Self::segment_fuer(m, 0.0, m.dauer.max(0.04), 0.0, TonEinst::default());
                     let t = if let Some((_, q)) = self.trim { q } else { 0.0 };
-                    Player::neu(vec![seg], t, self.weck.clone())
+                    Player::neu(vec![seg], Vec::new(), t, self.weck.clone())
                 }),
                 Some(Belegung::Timeline(_)) => {
                     let mut segs = Vec::new();
                     let mut start = 0.0;
                     for c in &self.projekt.clips {
                         if let Some(m) = self.medium(c.medien_id) {
-                            segs.push(Self::segment_fuer(m, c.ein, c.aus, start));
+                            segs.push(Self::segment_fuer(m, c.ein, c.aus, start, c.ton));
                         }
                         start += c.dauer();
                     }
                     self.kopf = self.kopf.min(start);
-                    Some(Player::neu(segs, self.kopf, self.weck.clone()))
+                    let tonclips = self
+                        .projekt
+                        .ton_clips
+                        .iter()
+                        .filter_map(|c| {
+                            let m = self.medium(c.medien_id)?;
+                            Some(TonAbschnitt { pfad: m.pfad.clone(), quell_dauer: m.dauer, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton })
+                        })
+                        .collect();
+                    self.ton_version = self.projekt.ton_version;
+                    Some(Player::neu(segs, tonclips, self.kopf, self.weck.clone()))
                 }
                 None => None,
             };
@@ -320,6 +354,17 @@ impl App {
                     p.abspielen();
                 }
                 self.player = Some(p);
+            }
+        }
+        // Lautstaerke/Blenden geaendert (Regler): live an den Player, ohne Neuaufbau
+        if matches!(self.belegung, Some(Belegung::Timeline(_))) && self.ton_version != self.projekt.ton_version {
+            self.ton_version = self.projekt.ton_version;
+            if let Some(p) = &self.player {
+                let medien = &self.bib.medien;
+                let da = |id: u32| medien.iter().any(|m| m.id == id);
+                let a = self.projekt.clips.iter().filter(|c| da(c.medien_id)).map(|c| c.ton).collect();
+                let b = self.projekt.ton_clips.iter().filter(|c| da(c.medien_id)).map(|c| c.ton).collect();
+                p.ton_setzen(a, b);
             }
         }
         // Trimmen: Bild an der Schnittkante
@@ -358,7 +403,7 @@ impl App {
         let ui = Ui { g, e, gesperrt: self.dateiwahl.is_some() || self.export_dialog.is_some() };
 
         let (kopf, rest) = fenster.oben_ab(44.0);
-        let (zeitleiste, mitte) = rest.unten_ab(214.0);
+        let (zeitleiste, mitte) = rest.unten_ab(self.zl.hoehe(&self.projekt).min(rest.h * 0.55));
         self.kopf(&ui, kopf);
         let (medien, rest) = mitte.links_ab(300.0);
         let (eigen, player) = rest.rechts_ab(280.0);
@@ -423,7 +468,16 @@ impl App {
                 .iter()
                 .filter_map(|c| {
                     let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
-                    Some(ExportClip { info, ein: c.ein, aus: c.aus })
+                    Some(ExportClip { info, ein: c.ein, aus: c.aus, ton: c.ton })
+                })
+                .collect(),
+            ton_clips: self
+                .projekt
+                .ton_clips
+                .iter()
+                .filter_map(|c| {
+                    let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
+                    Some(ExportTonClip { info, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton })
                 })
                 .collect(),
             aufloesung: self.projekt.aufloesung(medien),
@@ -449,12 +503,7 @@ impl App {
             Taste::Buchstabe('Y') if e.strg => return self.projekt.wiederholen(),
             Taste::Buchstabe('Z') if e.strg => return self.projekt.wiederholen(),
             Taste::Buchstabe('I') => return self.statistik = !self.statistik,
-            Taste::Buchstabe('S') => {
-                if let Some(id) = self.projekt.teilen(self.kopf) {
-                    self.zl.auswahl = Some(id);
-                }
-                return;
-            }
+            Taste::Buchstabe('S') => return self.zl.teilen(&mut self.projekt, self.kopf),
             Taste::Plus => return self.zl.zoomen(self.zl.pps * 1.5, None, self.kopf),
             Taste::Minus => return self.zl.zoomen(self.zl.pps / 1.5, None, self.kopf),
             Taste::Entf | Taste::Zurueck => {
@@ -510,6 +559,7 @@ impl App {
             self.bib.medien.retain(|m| m.id != id);
             self.projekt.medium_entfernen(id);
             self.film.entfernen(id);
+            self.wellen.entfernen(id);
             self.vergessen.push(id);
             self.auswahl = i.and_then(|i| self.bib.medien.get(i.min(self.bib.medien.len().saturating_sub(1)))).map(|m| m.id);
         }
@@ -531,11 +581,25 @@ impl App {
     /// Medium an die Timeline (ans Ende oder an `index`), Kopf an den neuen Clip
     fn an_timeline(&mut self, id: u32, index: Option<usize>) {
         let Some(m) = self.medium(id).cloned() else { return };
+        // Musik/Ton: auf eine Tonspur am Kopf
+        if m.art == Art::Audio {
+            return self.auf_tonspur(id, self.kopf, 0);
+        }
         if let Some(neu) = self.projekt.einfuegen(&m, index) {
             self.zl.auswahl = Some(neu);
             if let Some(i) = self.projekt.index(neu) {
                 self.kopf = self.projekt.start(i);
             }
+            self.modus = Modus::Timeline;
+            self.fokus = Bereich::Timeline;
+        }
+    }
+
+    /// Ton einer Datei (Musik oder Ton eines Videos) auf eine Tonspur legen
+    fn auf_tonspur(&mut self, id: u32, t: f64, spur: usize) {
+        let Some(m) = self.medium(id).cloned() else { return };
+        if let Some(neu) = self.projekt.ton_einfuegen(&m, t, spur) {
+            self.zl.auswahl = Some(neu);
             self.modus = Modus::Timeline;
             self.fokus = Bereich::Timeline;
         }
@@ -612,7 +676,7 @@ impl App {
             kachel(ui, k, m, gewaehlt, &self.film);
             // ＋ = an die Timeline (bei Maus ueber der Kachel)
             let plus = R::neu(k.rechts() - 28.0, k.y + 4.0, 24.0, 24.0);
-            let ueber = ui.ueber(k) && inhalt.enthaelt(ui.e.maus) && self.medien_ziehen.is_none() && m.art != Art::Audio;
+            let ueber = ui.ueber(k) && inhalt.enthaelt(ui.e.maus) && self.medien_ziehen.is_none();
             if ueber && ui.knopf(plus, Some(sym::PLUS), "", KnopfArt::Normal, true) {
                 anhaengen = Some(m.id);
             } else if ui.doppel_in(k) && inhalt.enthaelt(ui.e.maus) {
@@ -652,7 +716,9 @@ impl App {
         let (id, aktiv) = (z.id, z.aktiv);
         if ui.e.losgelassen || !ui.e.links_unten {
             self.medien_ziehen = None;
-            if aktiv && self.zl.ueber(m) {
+            if let (true, Some((t, spur))) = (aktiv, self.zl.ton_ziel(m)) {
+                self.auf_tonspur(id, t, spur);
+            } else if aktiv && self.zl.ueber(m) {
                 let i = self.zl.einfuege_index(&self.projekt, m.0);
                 self.an_timeline(id, Some(i));
             }
@@ -853,8 +919,20 @@ impl App {
         let (kopf, inhalt) = r.oben_ab(34.0);
         ui.panel_kopf(kopf, "Eigenschaften", "");
         let inhalt = inhalt.innen_xy(14.0, 6.0);
-        // Timeline: ausgewaehlter Clip; sonst die Quelle
-        let clip = if self.modus == Modus::Timeline { self.zl.auswahl.and_then(|id| self.projekt.clip(id).copied()) } else { None };
+        // Timeline: ausgewaehlter Clip (Video- oder Ton-Clip); sonst die Quelle
+        let clip: Option<GewaehlterClip> = if self.modus == Modus::Timeline {
+            self.zl.auswahl.and_then(|id| {
+                if let Some(i) = self.projekt.index(id) {
+                    let c = self.projekt.clips[i];
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: self.projekt.start(i), ein: c.ein, aus: c.aus, ton: c.ton, tonspur: false })
+                } else {
+                    let c = self.projekt.ton_clip(id)?;
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: c.start, ein: c.ein, aus: c.aus, ton: c.ton, tonspur: true })
+                }
+            })
+        } else {
+            None
+        };
         let m = match clip {
             Some(c) => self.medium(c.medien_id).cloned(),
             None if self.modus == Modus::Quelle => self.gewaehlt().cloned(),
@@ -881,12 +959,14 @@ impl App {
 
         if let Some(c) = clip {
             let fps = self.projekt.fps(&self.bib.medien);
-            abschnitt("Clip auf der Timeline", &mut y);
-            let start = self.projekt.index(c.id).map_or(0.0, |i| self.projekt.start(i));
-            zeile("Start", &timecode(start, fps), ui::TEXT, &mut y);
-            zeile("Länge", &timecode(c.dauer(), fps), ui::TEXT, &mut y);
+            abschnitt(if c.tonspur { "Clip auf der Tonspur" } else { "Clip auf der Timeline" }, &mut y);
+            zeile("Start", &timecode(c.start, fps), ui::TEXT, &mut y);
+            zeile("Länge", &timecode(c.aus - c.ein, fps), ui::TEXT, &mut y);
             if m.art != Art::Bild {
                 zeile("Aus Quelle", &format!("{} – {}", timecode(c.ein, fps), timecode(c.aus, fps)), ui::TEXT, &mut y);
+            }
+            if m.audio.is_some() && m.art != Art::Bild {
+                y = self.ton_regler(ui, R::neu(inhalt.x, y, inhalt.w, inhalt.unten() - y), c, &m);
             }
         }
 
@@ -950,7 +1030,7 @@ impl App {
         let aktionen = self.zl.zeichnen(
             ui,
             r,
-            Kontext { projekt: &mut self.projekt, medien: &medien, film: &self.film, kopf: self.kopf, fps, laeuft, von_aussen },
+            Kontext { projekt: &mut self.projekt, medien: &medien, film: &self.film, wellen: &self.wellen, kopf: self.kopf, fps, laeuft, von_aussen },
         );
         self.bib.medien = medien;
         for a in aktionen {
@@ -1127,4 +1207,75 @@ struct Scrub {
     bewegt: Instant,
     /// Bildgenaue Suche fuer `ziel` ist schon unterwegs
     genau: bool,
+}
+
+/// Der in der Timeline gewaehlte Clip (Hauptspur oder Tonspur)
+#[derive(Clone, Copy)]
+struct GewaehlterClip {
+    id: u32,
+    medien_id: u32,
+    start: f64,
+    ein: f64,
+    aus: f64,
+    ton: TonEinst,
+    tonspur: bool,
+}
+
+impl App {
+    /// Lautstaerke, Blenden, Stumm, Ton abtrennen. Liefert das neue y.
+    fn ton_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip, m: &MedienInfo) -> f32 {
+        let g = ui.g;
+        let mut y = r.y + 10.0;
+        g.text("TON IM CLIP", R::neu(r.x, y, r.w, 18.0), Stil::ui(11.0), ui::LEISE);
+        y += 24.0;
+        let dauer = c.aus - c.ein;
+        let max_blende = (dauer / 2.0).min(5.0) as f32;
+        let zeilen: [(&str, f32, f32, f32, String); 3] = [
+            ("Lautstärke", c.ton.lautstaerke, 0.0, 2.0, format!("{:.0} %", c.ton.lautstaerke * 100.0)),
+            ("Einblenden", c.ton.einblenden as f32, 0.0, max_blende, format!("{:.1} s", c.ton.einblenden).replace('.', ",")),
+            ("Ausblenden", c.ton.ausblenden as f32, 0.0, max_blende, format!("{:.1} s", c.ton.ausblenden).replace('.', ",")),
+        ];
+        for (i, (name, wert, min, max, text)) in zeilen.into_iter().enumerate() {
+            let zeile = R::neu(r.x, y, r.w, 24.0);
+            let (kr, rest) = zeile.links_ab(84.0);
+            let (regler, wr) = rest.rechts_ab(46.0);
+            g.text(name, kr, Stil::ui(12.0), ui::LEISE);
+            g.text(&text, wr, Stil::ui(11.5).rechts(), ui::TEXT);
+            if c.ton.stumm {
+                g.rund(R::neu(regler.x + 6.0, regler.y + 10.0, regler.w - 12.0, 4.0), 2.0, ui::RAND);
+            } else if let Some((v, phase)) = ui.regler(regler, wert, min, max) {
+                if phase == ReglerPhase::Start {
+                    self.projekt.merken();
+                }
+                let mut t = c.ton;
+                match i {
+                    // Lautstaerke rastet bei 100 % ein
+                    0 => t.lautstaerke = if (v - 1.0).abs() < 0.04 { 1.0 } else { (v * 100.0).round() / 100.0 },
+                    1 => t.einblenden = ((v * 10.0).round() / 10.0) as f64,
+                    _ => t.ausblenden = ((v * 10.0).round() / 10.0) as f64,
+                }
+                self.projekt.ton_setzen(c.id, t);
+                if phase == ReglerPhase::Ende {
+                    self.projekt.merken_ohne_wirkung_verwerfen();
+                }
+            }
+            y += 28.0;
+        }
+        // Knoepfe: Stumm / Ton abtrennen
+        y += 4.0;
+        let (k1, rest) = R::neu(r.x, y, r.w, 30.0).links_ab((r.w - 8.0) / 2.0);
+        let (_, k2) = rest.links_ab(8.0);
+        let (sym_stumm, text_stumm) = if c.ton.stumm { (sym::LAUT, "Ton an") } else { (sym::STUMM, "Stumm") };
+        if ui.knopf(k1, Some(sym_stumm), text_stumm, KnopfArt::Normal, true) {
+            self.projekt.merken();
+            self.projekt.ton_setzen(c.id, TonEinst { stumm: !c.ton.stumm, ..c.ton });
+        }
+        if !c.tonspur {
+            let kann = !c.ton.stumm && m.art == Art::Video;
+            if ui.knopf(k2, Some(sym::TON_ABTRENNEN), "Abtrennen", KnopfArt::Normal, kann) {
+                self.zl.ton_abtrennen(&mut self.projekt, &self.bib.medien);
+            }
+        }
+        y + 38.0
+    }
 }

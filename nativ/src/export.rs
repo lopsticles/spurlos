@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use crate::dekoder::{sperren, Weck};
 use crate::medien::{Art, MedienInfo};
+use crate::projekt::TonEinst;
 
 /// Kein Konsolenfenster fuer ffmpeg
 const OHNE_FENSTER: u32 = 0x0800_0000;
@@ -91,11 +92,24 @@ pub struct ExportClip {
     pub info: MedienInfo,
     pub ein: f64,
     pub aus: f64,
+    pub ton: TonEinst,
+}
+
+/// Clip auf einer Tonspur
+#[derive(Clone)]
+pub struct ExportTonClip {
+    pub info: MedienInfo,
+    pub ein: f64,
+    pub aus: f64,
+    /// Beginn auf der Timeline
+    pub start: f64,
+    pub ton: TonEinst,
 }
 
 #[derive(Clone)]
 pub struct Auftrag {
     pub clips: Vec<ExportClip>,
+    pub ton_clips: Vec<ExportTonClip>,
     pub breite: u32,
     pub hoehe: u32,
     pub fps: f64,
@@ -196,13 +210,15 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
         ));
         graph.push(v);
 
-        // --- Ton: eigener Ton oder Stille gleicher Laenge
-        if clip.info.audio.is_some() && !bild {
+        // --- Ton: eigener Ton (mit Lautstaerke/Blenden) oder Stille gleicher Laenge
+        if clip.info.audio.is_some() && !bild && !clip.ton.stumm {
             graph.push(format!(
                 "[{i}:a:0]aresample=48000:async=1:first_pts=0,\
-                 aformat=sample_fmts=fltp:channel_layouts=stereo,\
-                 apad=whole_dur={d},atrim=duration={d},asetpts=PTS-STARTPTS[a{i}]",
-                d = zeit(dauer)
+                 {m}aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 apad=whole_dur={d},atrim=duration={d},asetpts=PTS-STARTPTS{t}[a{i}]",
+                m = mono_zu_stereo(&clip.info),
+                d = zeit(dauer),
+                t = ton_filter(&clip.ton, dauer)
             ));
         } else {
             graph.push(format!(
@@ -215,10 +231,46 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     }
     graph.push(format!("{verkettung}concat=n={}:v=1:a=1[v][a]", a.clips.len()));
 
+    // --- Tonspuren: eigene Eingaben (nur Ton), an ihre Stelle versetzt, dazugemischt
+    let mut ton_marken = String::new();
+    let n = a.clips.len();
+    let gesamt: f64 = a.clips.iter().map(|c| c.aus - c.ein).sum();
+    let mut j = 0;
+    for tc in &a.ton_clips {
+        // Was hinter dem Ende der Hauptspur liegt, entfaellt (die Hauptspur bestimmt die Laenge)
+        let dauer = (tc.aus - tc.ein).min(gesamt - tc.start);
+        if tc.ton.stumm || tc.info.audio.is_none() || dauer < 0.01 {
+            continue;
+        }
+        for x in ["-protocol_whitelist".to_string(), "file".into(), "-vn".into(), "-ss".into(), zeit(tc.ein), "-t".into(), zeit(dauer), "-i".into()] {
+            args.push(x.into());
+        }
+        args.push(tc.info.pfad.clone().into_os_string());
+        let ms = (tc.start * 1000.0).round() as u64;
+        graph.push(format!(
+            "[{k}:a:0]aresample=48000:async=1:first_pts=0,\
+             {m}aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             atrim=duration={d},asetpts=PTS-STARTPTS{t},adelay=delays={ms}:all=1[t{j}]",
+            k = n + j,
+            m = mono_zu_stereo(&tc.info),
+            d = zeit(dauer),
+            t = ton_filter(&tc.ton, dauer)
+        ));
+        ton_marken.push_str(&format!("[t{j}]"));
+        j += 1;
+    }
+    let ton_ausgang = if j > 0 {
+        // normalize=0: jede Spur behaelt ihre Lautstaerke (kein Herunterteilen)
+        graph.push(format!("[a]{ton_marken}amix=inputs={}:duration=first:normalize=0:dropout_transition=0[am]", j + 1));
+        "[am]"
+    } else {
+        "[a]"
+    };
+
     let mut s = |x: &str| args.push(x.into());
     s("-filter_complex");
     s(&graph.join(";"));
-    for x in ["-map", "[v]", "-map", "[a]"] {
+    for x in ["-map", "[v]", "-map", ton_ausgang] {
         s(x);
     }
     // Keine Metadaten der Quellen uebernehmen (Handy-Videos enthalten oft GPS-Ort).
@@ -292,6 +344,28 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     }
     args.push(a.ziel.as_os_str().to_owned());
     args
+}
+
+/// Mono auf beide Kanaele in voller Lautstaerke (der Standard-Hochmischer nimmt -3 dB)
+fn mono_zu_stereo(m: &MedienInfo) -> &'static str {
+    if m.audio.as_ref().is_some_and(|a| a.kanaele == 1) { "pan=stereo|c0=c0|c1=c0," } else { "" }
+}
+
+/// Lautstaerke und Blenden als Filter (leer, wenn nichts zu tun ist)
+fn ton_filter(t: &TonEinst, dauer: f64) -> String {
+    let mut f = String::new();
+    if (t.lautstaerke - 1.0).abs() > 0.001 {
+        f.push_str(&format!(",volume={:.3}", t.lautstaerke));
+    }
+    let ein = t.einblenden.min(dauer);
+    if ein > 0.0 {
+        f.push_str(&format!(",afade=t=in:st=0:d={}", zeit(ein)));
+    }
+    let aus = t.ausblenden.min(dauer);
+    if aus > 0.0 {
+        f.push_str(&format!(",afade=t=out:st={}:d={}", zeit((dauer - aus).max(0.0)), zeit(aus)));
+    }
+    f
 }
 
 /// Meldet ffmpeg, dass d3d11va ein Bild nicht dekodieren konnte?
@@ -558,7 +632,8 @@ mod tests {
 
     fn auftrag(clips: Vec<MedienInfo>) -> Auftrag {
         Auftrag {
-            clips: clips.into_iter().enumerate().map(|(i, info)| ExportClip { info, ein: i as f64, aus: i as f64 + 2.5 }).collect(),
+            clips: clips.into_iter().enumerate().map(|(i, info)| ExportClip { info, ein: i as f64, aus: i as f64 + 2.5, ton: TonEinst::default() }).collect(),
+            ton_clips: Vec::new(),
             breite: 1920,
             hoehe: 1080,
             fps: 30.0,
@@ -619,6 +694,38 @@ mod tests {
         let mut a = auftrag(vec![info(Art::Video, true, None)]);
         a.breite = 1921;
         assert!(pruefen(&a).is_err());
+    }
+
+    #[test]
+    fn ton_mischen_mit_blenden() {
+        let mut a = auftrag(vec![info(Art::Video, true, None), info(Art::Video, true, None)]);
+        a.clips[0].ton = TonEinst { lautstaerke: 0.5, einblenden: 1.0, ausblenden: 0.5, stumm: false };
+        a.clips[1].ton.stumm = true;
+        a.ton_clips.push(ExportTonClip {
+            info: info(Art::Audio, true, None),
+            ein: 3.0,
+            aus: 60.0,
+            start: 1.5,
+            ton: TonEinst { lautstaerke: 0.8, ..TonEinst::default() },
+        });
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("volume=0.500,afade=t=in:st=0:d=1.000000,afade=t=out:st=2.000000:d=0.500000[a0]"), "{g}");
+        assert!(g.contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.500000,aformat=sample_fmts=fltp:channel_layouts=stereo[a1]"), "stumm = Stille");
+        // Tonspur: 5 s Hauptspur, Start 1,5 s -> hoechstens 3,5 s
+        assert!(g.contains("[2:a:0]") && g.contains("atrim=duration=3.500000") && g.contains("adelay=delays=1500:all=1[t0]"), "{g}");
+        assert!(g.contains("[a][t0]amix=inputs=2:duration=first:normalize=0"));
+        assert!(args.contains(&"[am]".to_string()) && args.contains(&"-vn".to_string()));
+    }
+
+    #[test]
+    fn mono_volle_lautstaerke() {
+        let mut a = auftrag(vec![info(Art::Video, true, None), info(Art::Video, true, None)]);
+        a.clips[0].info.audio.as_mut().unwrap().kanaele = 1;
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("[0:a:0]aresample=48000:async=1:first_pts=0,pan=stereo|c0=c0|c1=c0,aformat"), "{g}");
+        assert!(g.contains("[1:a:0]aresample=48000:async=1:first_pts=0,aformat"), "Stereo unveraendert");
     }
 
     #[test]

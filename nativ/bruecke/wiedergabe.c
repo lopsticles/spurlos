@@ -634,8 +634,11 @@ int ve_audio_empfangen(VeQuelle *q, VeTon **ton)
         av_channel_layout_compare(&q->swr_ein, &f->ch_layout) != 0) {
         swr_free(&q->swr);
         av_channel_layout_uninit(&q->swr_ein);
+        /* Mono: auf beide Kanaele in voller Lautstaerke (Standard waere -3 dB) */
+        static const double mono_matrix[2] = { 1.0, 1.0 };
         if (swr_alloc_set_opts2(&q->swr, &stereo, AV_SAMPLE_FMT_FLT, 48000,
                                 &f->ch_layout, (enum AVSampleFormat)f->format, f->sample_rate, 0, NULL) < 0 ||
+            (f->ch_layout.nb_channels == 1 && swr_set_matrix(q->swr, mono_matrix, 1) < 0) ||
             swr_init(q->swr) < 0) {
             swr_free(&q->swr);
             av_frame_unref(f);
@@ -741,4 +744,14 @@ raus:
     av_packet_free(&p);
     av_frame_free(&f);
     return rc;
+}
+
+/* Nur Ton: den Bildstrom vom Demuxer verwerfen lassen (wird dann nicht von der
+ * Platte gelesen) - fuer Ton-Clips und die Wellenform. */
+void ve_quelle_nur_ton(VeQuelle *q)
+{
+    if (q->vi >= 0) {
+        q->fmt->streams[q->vi]->discard = AVDISCARD_ALL;
+        avcodec_free_context(&q->vdec);
+    }
 }

@@ -5,10 +5,11 @@
 //! (IAudioClock) sagt, welches Sample gerade aus dem Lautsprecher kommt; eine
 //! Liste der geschriebenen Abschnitte ordnet ihm seine Zeit zu.
 //!
-//! Der Ton wird ueber die Clipgrenzen hinweg gezogen: aus dem Tonring des
-//! Dekodierers, zu dem die Schreibposition gerade gehoert. Clips ohne Ton
-//! (Standbild, stummes Video) liefern Stille mit Zeitangabe, damit die Uhr
-//! lueckenlos weiterlaeuft. Ohne Tongeraet laeuft die Uhr mit der Systemzeit.
+//! Mischer (Stufe 3): Ton der Hauptspur (Clip unter der Schreibposition) plus
+//! alle Ton-Clips, die gerade laufen - jeweils mit Lautstaerke und Blenden.
+//! Geschrieben wird in Stuecken, die an jeder Clipgrenze enden. Clips ohne Ton
+//! liefern Stille mit Zeitangabe, damit die Uhr lueckenlos weiterlaeuft.
+//! Ohne Tongeraet laeuft die Uhr mit der Systemzeit.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::*;
@@ -22,14 +23,17 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::dekoder::sperren;
+use crate::dekoder::{sperren, Dekodierer};
 use crate::player::Steuer;
+use crate::projekt::TonEinst;
 
 const RATE: u64 = 48_000;
 /// Vorrat im Geraetepuffer. Klein, damit Pause und Suchen sofort greifen.
 const VORRAT: u64 = RATE * 60 / 1000;
 /// So weit darf der Tonring neben der erwarteten Stelle liegen (Sekunden)
 const SPIEL: f64 = 0.02;
+/// So viel Geschriebenes merken (fuer das Zuruecklegen beim Pausieren)
+const VERLAUF: u64 = RATE / 4;
 
 pub fn ausgabe(s: Arc<Steuer>) {
     unsafe {
@@ -45,7 +49,7 @@ pub fn ausgabe(s: Arc<Steuer>) {
 /// Kein Tongeraet: Ton verwerfen, Uhr nie auf den Ton warten lassen.
 fn ohne_geraet(s: &Steuer) {
     while !s.stopp.load(Acquire) {
-        for d in sperren(&s.dek).iter().flatten() {
+        for d in sperren(&s.dek).iter().chain(sperren(&s.ton_dek).iter()).flatten() {
             sperren(&d.g.ton).v.clear();
             d.g.ton_cv.notify_all();
         }
@@ -73,13 +77,29 @@ struct Abschnitt {
     serie: u64,
 }
 
+/// Was eine Quelle zu einem Stueck beigetragen hat (roh, vor Lautstaerke)
+struct Beitrag {
+    d: Arc<Dekodierer>,
+    /// fuehrende Stille (Ton der Quelle beginnt spaeter), in Frames
+    luecke: usize,
+    roh: Vec<f32>,
+    /// Quellzeit des ersten Samples in `roh`
+    pts: f64,
+}
+
+/// Ein geschriebenes Stueck mit Ton (fuer das Zuruecklegen beim Pausieren)
+struct Stueck {
+    geraet_start: u64,
+    n: usize,
+    beitraege: Vec<Beitrag>,
+}
+
 /// Schreibt in den Geraetepuffer und fuehrt die Abschnittsliste.
 struct Schreiber<'a> {
     ziel: &'a IAudioRenderClient,
     geschrieben: u64,
     abschnitte: VecDeque<Abschnitt>,
-    /// Zuletzt geschriebener Ton (fuer Pause: noch nicht gespielten Rest zuruecklegen)
-    verlauf: VecDeque<f32>,
+    verlauf: VecDeque<Stueck>,
 }
 
 impl Schreiber<'_> {
@@ -90,22 +110,15 @@ impl Schreiber<'_> {
         self.ziel.GetBuffer(n as u32)?;
         self.ziel.ReleaseBuffer(n as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
         self.abschnitt(n, pts, serie);
-        if pts.is_some() {
-            self.verlauf.extend(std::iter::repeat_n(0.0, n * 2));
-            self.verlauf_kuerzen();
-        }
         Ok(())
     }
 
-    unsafe fn ton(&mut self, quelle: impl Iterator<Item = f32>, n: usize, pts: f64, serie: u64) -> Result<()> {
+    unsafe fn ton(&mut self, daten: &[f32], pts: f64, serie: u64) -> Result<()> {
+        let n = daten.len() / 2;
         let ziel = std::slice::from_raw_parts_mut(self.ziel.GetBuffer(n as u32)? as *mut f32, n * 2);
-        for (z, q) in ziel.iter_mut().zip(quelle) {
-            *z = q;
-            self.verlauf.push_back(q);
-        }
+        ziel.copy_from_slice(daten);
         self.ziel.ReleaseBuffer(n as u32, 0)?;
         self.abschnitt(n, Some(pts), serie);
-        self.verlauf_kuerzen();
         Ok(())
     }
 
@@ -114,9 +127,11 @@ impl Schreiber<'_> {
         self.geschrieben += n as u64;
     }
 
-    fn verlauf_kuerzen(&mut self) {
-        let zu_viel = self.verlauf.len().saturating_sub(VORRAT as usize * 4);
-        self.verlauf.drain(..zu_viel);
+    fn merken(&mut self, s: Stueck) {
+        self.verlauf.push_back(s);
+        while self.verlauf.front().is_some_and(|v| v.geraet_start + (v.n as u64) + VERLAUF < self.geschrieben) {
+            self.verlauf.pop_front();
+        }
     }
 }
 
@@ -189,9 +204,7 @@ unsafe fn laufen(s: &Steuer) -> Result<()> {
         }
         let soll = sperren(&s.uhr).laeuft && s.start_frei.load(Acquire);
         if lief && !soll && gestartet {
-            if let Some(c) = cursor {
-                zuruecklegen(s, &mut w, c, position().0, serie);
-            }
+            zuruecklegen(s, &mut w, position().0, serie);
             cursor = None;
         }
         lief = soll;
@@ -240,93 +253,169 @@ unsafe fn laufen(s: &Steuer) -> Result<()> {
     Ok(())
 }
 
-/// Bis zu `frei` Samples ab Timeline-Zeit `cursor` schreiben, ueber Clipgrenzen hinweg.
-/// Bricht ab, wenn der Ton noch nicht da ist (Aussetzer -> Rest wird Stille ohne Zeit).
+// ---------------------------------------------------------------- Mischer
+
+/// Eine Quelle in einem Stueck
+struct Quelle {
+    d: Arc<Dekodierer>,
+    /// erwartete Quellzeit am Stueckanfang
+    erwartet: f64,
+    /// Zeit im Clip am Stueckanfang und Clipdauer (fuer die Blenden)
+    im_clip: f64,
+    dauer: f64,
+    einst: TonEinst,
+}
+
+/// Kann die Quelle `n` Frames ab `erwartet` liefern? Veraltetes wird dabei verworfen.
+fn bereit(d: &Dekodierer, erwartet: f64, n: usize) -> bool {
+    let mut r = sperren(&d.g.ton);
+    loop {
+        if r.v.is_empty() {
+            return r.ende;
+        }
+        let abw = r.pts - erwartet;
+        if abw < -SPIEL {
+            // Ring liegt vor der Stelle: ueberspringen
+            let weg = (((-abw) * RATE as f64).round() as usize).min(r.v.len() / 2);
+            r.v.drain(..weg * 2);
+            r.pts += weg as f64 / RATE as f64;
+            d.g.ton_cv.notify_all();
+            continue;
+        }
+        let luecke = if abw > SPIEL { (abw * RATE as f64).round() as usize } else { 0 };
+        return luecke >= n || r.v.len() / 2 >= n - luecke || r.ende;
+    }
+}
+
+/// `n` Frames nehmen (vorher `bereit` pruefen): fuehrende Luecke, Ton, Rest Stille.
+fn nehmen(d: &Arc<Dekodierer>, erwartet: f64, n: usize) -> Beitrag {
+    let mut r = sperren(&d.g.ton);
+    let abw = r.pts - erwartet;
+    let luecke = if abw > SPIEL { ((abw * RATE as f64).round() as usize).min(n) } else { 0 };
+    let k = (n - luecke).min(r.v.len() / 2);
+    let pts = r.pts;
+    let roh: Vec<f32> = r.v.drain(..k * 2).collect();
+    r.pts += k as f64 / RATE as f64;
+    drop(r);
+    d.g.ton_cv.notify_all();
+    Beitrag { d: d.clone(), luecke, roh, pts }
+}
+
+/// Bis zu `frei` Samples ab Timeline-Zeit `cursor` mischen und schreiben.
+/// Bricht ab, wenn eine Quelle noch nicht so weit ist (Aussetzer -> Rest wird
+/// Stille ohne Zeit, die Uhr wartet).
 unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut usize, serie: u64) -> Result<()> {
-    while *frei > 0 && s.serie() == serie {
+    'stuecke: while *frei > 0 && s.serie() == serie {
         let t = *cursor;
         if t >= s.dauer - 1e-6 {
             break; // Ende der Timeline
         }
         let Some(k) = s.segment_bei(t) else { break };
         let seg = &s.segmente[k];
-        let bis_ende = (((seg.ende() - t) * RATE as f64).round() as usize).max(1);
-        let Some(d) = s.dek(k) else { break };
-        let stumm = seg.standbild || d.g.fehler.get().is_some() || d.g.info().is_some_and(|i| !i.hat_audio);
-        if stumm {
-            let n = (*frei).min(bis_ende);
-            w.stille(n, Some(t), serie)?;
-            *cursor += n as f64 / RATE as f64;
-            *frei -= n;
-            continue;
-        }
-        if d.g.info().is_none() {
-            break; // Datei wird noch geoeffnet
-        }
-        let erwartet = seg.quelle(t);
-        let mut r = sperren(&d.g.ton);
-        if r.v.is_empty() {
-            if !r.ende {
-                break; // Aussetzer
+
+        // Stueck endet an der naechsten Grenze (Abschnitt, Beginn/Ende eines Ton-Clips)
+        let mut grenze = seg.ende().min(s.dauer);
+        for c in &s.tonclips {
+            if c.start > t + 1e-9 {
+                grenze = grenze.min(c.start);
+            } else if c.ende() > t + 1e-9 {
+                grenze = grenze.min(c.ende());
             }
-            // Ton der Datei ist kuerzer als der Clip: Stille bis zum Clipende
-            drop(r);
-            let n = (*frei).min(bis_ende);
-            w.stille(n, Some(t), serie)?;
-            *cursor += n as f64 / RATE as f64;
-            *frei -= n;
-            continue;
         }
-        let abweichung = r.pts - erwartet;
-        if abweichung < -SPIEL {
-            // Ring liegt vor der Stelle: ueberspringen
-            let weg = (((-abweichung) * RATE as f64).round() as usize).min(r.v.len() / 2);
-            r.v.drain(..weg * 2);
-            r.pts += weg as f64 / RATE as f64;
-            d.g.ton_cv.notify_all();
-            continue;
+        let n = (*frei).min((((grenze - t) * RATE as f64).round() as usize).max(1));
+        let (abschnitt_ton, clip_ton) = sperren(&s.ton).clone();
+
+        // Quellen sammeln
+        let mut quellen: Vec<Quelle> = Vec::new();
+        let e = abschnitt_ton.get(k).copied().unwrap_or_default();
+        if !seg.standbild && !e.stumm {
+            let Some(d) = s.dek(k) else { break };
+            if d.g.fehler.get().is_none() {
+                let Some(i) = d.g.info() else { break }; // Datei wird noch geoeffnet
+                if i.hat_audio {
+                    quellen.push(Quelle { erwartet: seg.quelle(t), im_clip: t - seg.start, dauer: seg.aus - seg.ein, einst: e, d });
+                }
+            }
         }
-        if abweichung > SPIEL {
-            // Ton beginnt erst spaeter (z. B. nach dem Suchen): Luecke mit Stille
-            drop(r);
-            let n = (*frei).min(bis_ende).min(((abweichung * RATE as f64).round() as usize).max(1));
-            w.stille(n, Some(t), serie)?;
-            *cursor += n as f64 / RATE as f64;
-            *frei -= n;
-            continue;
+        for (j, c) in s.tonclips.iter().enumerate() {
+            if !(c.start <= t + 1e-9 && c.ende() > t + 1e-9) {
+                continue;
+            }
+            let e = clip_ton.get(j).copied().unwrap_or_default();
+            if e.stumm {
+                continue;
+            }
+            let Some(d) = s.ton_dek(j) else { break 'stuecke };
+            if d.g.fehler.get().is_some() {
+                continue;
+            }
+            let Some(i) = d.g.info() else { break 'stuecke };
+            if i.hat_audio {
+                quellen.push(Quelle { erwartet: c.quelle(t), im_clip: t - c.start, dauer: c.aus - c.ein, einst: e, d });
+            }
         }
-        let n = (*frei).min(r.v.len() / 2).min(bis_ende);
-        w.ton(r.v.drain(..n * 2), n, t, serie)?;
-        r.pts += n as f64 / RATE as f64;
-        drop(r);
-        d.g.ton_cv.notify_all();
+
+        // Alle bereit? Sonst nichts verbrauchen (sonst laege der Ton versetzt)
+        if !quellen.iter().all(|q| bereit(&q.d, q.erwartet, n)) {
+            break;
+        }
+
+        // Mischen
+        let mut mix = vec![0.0f32; n * 2];
+        let mut beitraege = Vec::with_capacity(quellen.len());
+        for q in &quellen {
+            let b = nehmen(&q.d, q.erwartet, n);
+            for (f, paar) in b.roh.chunks_exact(2).enumerate() {
+                let i = b.luecke + f;
+                let g = q.einst.faktor(q.im_clip + i as f64 / RATE as f64, q.dauer);
+                mix[i * 2] += paar[0] * g;
+                mix[i * 2 + 1] += paar[1] * g;
+            }
+            beitraege.push(b);
+        }
+        for x in &mut mix {
+            *x = x.clamp(-1.0, 1.0);
+        }
+        let geraet_start = w.geschrieben;
+        w.ton(&mix, t, serie)?;
+        w.merken(Stueck { geraet_start, n, beitraege });
         *cursor += n as f64 / RATE as f64;
         *frei -= n;
     }
     Ok(())
 }
 
-/// Pause: Was schon im Geraet liegt, laeuft noch ab (<= 60 ms). Den Ton-Rest
-/// zurueck in den Ring des Clips legen, damit es beim Fortsetzen nahtlos weitergeht.
-fn zuruecklegen(s: &Steuer, w: &mut Schreiber, cursor: f64, pos: u64, serie: u64) {
-    let Some(a) = w.abschnitte.iter().rev().find(|a| a.serie == serie && a.pts.is_some()) else { return };
-    let rest = ((a.start + a.laenge).saturating_sub(pos) as usize).min(w.verlauf.len() / 2);
-    if rest == 0 {
+/// Pause: Was schon im Geraet liegt, laeuft noch ab (<= 60 ms). Den noch nicht
+/// gespielten Ton jeder Quelle zurueck in ihren Ring legen, damit es beim
+/// Fortsetzen nahtlos weitergeht (neuestes Stueck zuerst).
+fn zuruecklegen(s: &Steuer, w: &mut Schreiber, pos: u64, serie: u64) {
+    if s.serie() != serie {
+        w.verlauf.clear();
         return;
     }
-    let rest_s = rest as f64 / RATE as f64;
-    // Nur innerhalb eines Clips zuruecklegen
-    let (Some(k), Some(k0)) = (s.segment_bei(cursor - 1e-6), s.segment_bei(cursor - rest_s)) else { return };
-    if k != k0 || s.segmente[k].standbild {
-        return;
-    }
-    let Some(d) = s.dek(k) else { return };
-    let mut r = sperren(&d.g.ton);
-    if s.serie() == serie {
-        for &x in w.verlauf.iter().rev().take(rest * 2) {
-            r.v.push_front(x);
+    while let Some(st) = w.verlauf.pop_back() {
+        let ende = st.geraet_start + st.n as u64;
+        if ende <= pos {
+            break; // schon gespielt
         }
-        r.pts -= rest_s;
+        let ab = (pos.max(st.geraet_start) - st.geraet_start) as usize; // erstes ungespieltes Frame im Stueck
+        for b in &st.beitraege {
+            let von = ab.max(b.luecke) - b.luecke; // in `roh`
+            if von * 2 >= b.roh.len() {
+                continue;
+            }
+            let zurueck = &b.roh[von * 2..];
+            let mut r = sperren(&b.d.g.ton);
+            // nur, wenn der Ring genau hinter diesem Stueck steht
+            let roh_ende = b.pts + (b.roh.len() / 2) as f64 / RATE as f64;
+            if (r.pts - roh_ende).abs() > 0.002 && !r.v.is_empty() {
+                continue;
+            }
+            for &x in zurueck.iter().rev() {
+                r.v.push_front(x);
+            }
+            r.pts = b.pts + von as f64 / RATE as f64;
+        }
     }
     w.verlauf.clear();
 }

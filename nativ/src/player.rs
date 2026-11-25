@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use crate::dekoder::{sperren, Dekodierer, Weck, Zaehler};
 use crate::ff::Bild;
+use crate::projekt::TonEinst;
 
 // ---------------------------------------------------------------- Abschnitte
 
@@ -30,6 +31,28 @@ pub struct Segment {
     pub start: f64,
     pub drehung: i32,
     pub standbild: bool,
+    /// Lautstaerke/Blenden des Clips (Anfangswert; live in `Steuer::ton`)
+    pub ton: TonEinst,
+}
+
+/// Clip auf einer Tonspur: eigener Dekodierer, der nur Ton liest
+#[derive(Clone)]
+pub struct TonAbschnitt {
+    pub pfad: PathBuf,
+    pub quell_dauer: f64,
+    pub ein: f64,
+    pub aus: f64,
+    pub start: f64,
+    pub ton: TonEinst,
+}
+
+impl TonAbschnitt {
+    pub fn ende(&self) -> f64 {
+        self.start + self.aus - self.ein
+    }
+    pub fn quelle(&self, t: f64) -> f64 {
+        self.ein + (t - self.start).max(0.0)
+    }
 }
 
 impl Segment {
@@ -93,6 +116,11 @@ pub struct Steuer {
     pub dauer: f64,
     /// Dekodierer je Abschnitt (nur aktueller + naechster)
     pub dek: Mutex<Vec<Option<Arc<Dekodierer>>>>,
+    /// Clips der Tonspuren und ihre Dekodierer (nur die gerade noetigen)
+    pub tonclips: Vec<TonAbschnitt>,
+    pub ton_dek: Mutex<Vec<Option<Arc<Dekodierer>>>>,
+    /// Lautstaerke/Blenden, live aenderbar: (Abschnitte, Ton-Clips)
+    pub ton: Mutex<(Vec<TonEinst>, Vec<TonEinst>)>,
     pub serie: AtomicU64,
     pub stopp: AtomicBool,
     pub uhr: Mutex<Uhr>,
@@ -116,6 +144,9 @@ impl Steuer {
     }
     pub fn dek(&self, i: usize) -> Option<Arc<Dekodierer>> {
         sperren(&self.dek).get(i).cloned().flatten()
+    }
+    pub fn ton_dek(&self, i: usize) -> Option<Arc<Dekodierer>> {
+        sperren(&self.ton_dek).get(i).cloned().flatten()
     }
 }
 
@@ -183,6 +214,9 @@ impl Messung {
     }
 }
 
+/// Ton-Clips so frueh oeffnen (Sekunden vor ihrem Beginn)
+const VORLAUF: f64 = 4.0;
+
 /// Dekodierer im Hintergrund beenden (das Warten auf die Faeden blockiert sonst)
 fn wegwerfen(d: Arc<Dekodierer>) {
     let _ = std::thread::Builder::new().name("aufraeumen".into()).spawn(move || drop(d));
@@ -190,14 +224,19 @@ fn wegwerfen(d: Arc<Dekodierer>) {
 
 impl Player {
     /// Neuer Player, angehalten bei Timeline-Zeit `t`.
-    pub fn neu(segmente: Vec<Segment>, t: f64, weck: Weck) -> Player {
+    pub fn neu(segmente: Vec<Segment>, tonclips: Vec<TonAbschnitt>, t: f64, weck: Weck) -> Player {
         let dauer = segmente.last().map_or(0.0, |s| s.ende());
         let n = segmente.len();
+        let m = tonclips.len();
         let t = t.clamp(0.0, (dauer - 0.001).max(0.0));
+        let ton = (segmente.iter().map(|s| s.ton).collect(), tonclips.iter().map(|c| c.ton).collect());
         let s = Arc::new(Steuer {
             segmente,
             dauer,
             dek: Mutex::new(vec![None; n]),
+            tonclips,
+            ton_dek: Mutex::new(vec![None; m]),
+            ton: Mutex::new(ton),
             serie: AtomicU64::new(1),
             stopp: AtomicBool::new(false),
             uhr: Mutex::new(Uhr::neu(t)),
@@ -258,6 +297,7 @@ impl Player {
                         seg.pfad.clone(),
                         seg.quell_dauer,
                         ziel,
+                        false,
                         self.s.weck.clone(),
                         self.s.z.clone(),
                     )));
@@ -265,6 +305,35 @@ impl Player {
             } else if let Some(x) = platz.take() {
                 wegwerfen(x);
             }
+        }
+        drop(d);
+        // Ton-Clips: offen, solange sie gleich drankommen oder gerade laufen
+        let mut d = sperren(&self.s.ton_dek);
+        for (i, platz) in d.iter_mut().enumerate() {
+            let c = &self.s.tonclips[i];
+            let noetig = c.start < t + VORLAUF && c.ende() > t - 0.5;
+            if noetig && platz.is_none() {
+                *platz = Some(Arc::new(Dekodierer::neu(
+                    c.pfad.clone(),
+                    c.quell_dauer,
+                    c.quelle(t),
+                    true,
+                    self.s.weck.clone(),
+                    self.s.z.clone(),
+                )));
+            } else if !noetig {
+                if let Some(x) = platz.take() {
+                    wegwerfen(x);
+                }
+            }
+        }
+    }
+
+    /// Lautstaerke/Blenden live aendern (Regler), ohne den Player neu aufzubauen
+    pub fn ton_setzen(&self, abschnitte: Vec<TonEinst>, tonclips: Vec<TonEinst>) {
+        let mut t = sperren(&self.s.ton);
+        if t.0.len() == abschnitte.len() && t.1.len() == tonclips.len() {
+            *t = (abschnitte, tonclips);
         }
     }
 
@@ -279,6 +348,15 @@ impl Player {
             u.grenze = f64::INFINITY;
         }
         self.pflegen(t);
+        // Ton-Clips auf die neue Stelle (bzw. ihren Anfang) setzen
+        for (i, c) in self.s.tonclips.iter().enumerate() {
+            if let Some(d) = self.s.ton_dek(i) {
+                let q = c.quelle(t);
+                if d.ziel() != (q, true) {
+                    d.suchen(q, true);
+                }
+            }
+        }
         if let Some(k) = self.s.segment_bei(t) {
             if let Some(d) = self.s.dek(k) {
                 d.suchen(self.s.segmente[k].quelle(t), genau);
@@ -471,7 +549,7 @@ impl Drop for Player {
         if let Some(a) = self.ausgabe.take() {
             let _ = a.join();
         }
-        for d in sperren(&self.s.dek).iter_mut() {
+        for d in sperren(&self.s.dek).iter_mut().chain(sperren(&self.s.ton_dek).iter_mut()) {
             if let Some(x) = d.take() {
                 wegwerfen(x);
             }
@@ -511,6 +589,7 @@ mod tests {
             start,
             drehung: 0,
             standbild,
+            ton: TonEinst::default(),
         };
         let a = seg(0.0, 2.0, 7.0, false);
         assert_eq!(a.ende(), 5.0);
@@ -523,6 +602,9 @@ mod tests {
             segmente: vec![a, b],
             dauer: 10.0,
             dek: Mutex::new(vec![None, None]),
+            tonclips: Vec::new(),
+            ton_dek: Mutex::new(Vec::new()),
+            ton: Mutex::new((Vec::new(), Vec::new())),
             serie: AtomicU64::new(1),
             stopp: AtomicBool::new(false),
             uhr: Mutex::new(Uhr::neu(0.0)),
