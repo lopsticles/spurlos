@@ -260,7 +260,7 @@ impl ExportDialog {
         }
 
         // Hinweise
-        let dauer: f64 = k.clips.iter().map(|c| c.aus - c.ein).sum();
+        let dauer: f64 = k.clips.iter().map(crate::export::ExportClip::dauer).sum();
         let info = format!(
             "{} Clips · {} · Ton AAC 192 kbit/s · Metadaten (z. B. GPS) werden nicht übernommen",
             k.clips.len(),

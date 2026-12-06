@@ -85,6 +85,8 @@ pub struct RohVideo {
     pub bit_tiefe: u32,
     pub hdr: Option<&'static str>,
     pub bt2020: bool,
+    /// Datei sagt nicht, welche Farbmatrix (BT.601/709) sie benutzt
+    pub matrix_unbekannt: bool,
     pub fps: f64,
     pub fps_nominal: f64,
     pub dauer: f64,
@@ -126,6 +128,7 @@ pub fn analysieren(pfad: &std::path::Path) -> Result<Roh, String> {
                 _ => None,
             },
             bt2020: v.farb_primaer == 9,
+            matrix_unbekannt: v.farb_matrix == 2,
             fps: v.fps,
             fps_nominal: v.fps_nominal,
             dauer: v.dauer,
@@ -413,5 +416,70 @@ mod tests {
         eprintln!("offen");
         let b = v.bild(0.0, 148, 112);
         eprintln!("bild {:?}", b.map(|b| b.len()));
+    }
+}
+
+// ---------------------------------------------------------------- Tempo (Stufe 4b)
+
+enum VeTempoRoh {}
+
+extern "C" {
+    fn ve_tempo_neu(kette: *const c_char) -> *mut VeTempoRoh;
+    fn ve_tempo_rein(t: *mut VeTempoRoh, daten: *const f32, frames: c_int) -> c_int;
+    fn ve_tempo_raus(t: *mut VeTempoRoh, ton: *mut *mut VeTon) -> c_int;
+    fn ve_tempo_frei(t: *mut VeTempoRoh);
+}
+
+/// atempo-Kette fuer ein Tempo - dieselbe fuer Vorschau und Export.
+/// Ein atempo-Glied kann 0,5 .. 100; darunter wird mit 0,5 vorgeschaltet.
+pub fn atempo_kette(tempo: f64) -> String {
+    let mut t = tempo;
+    let mut glieder = Vec::new();
+    while t < 0.5 - 1e-9 {
+        glieder.push("atempo=0.5".to_string());
+        t /= 0.5;
+    }
+    glieder.push(format!("atempo={t:.6}"));
+    glieder.join(",")
+}
+
+/// Tonstrecker (48 kHz float Stereo). Nur von einem Faden benutzen.
+pub struct Tempo(*mut VeTempoRoh);
+
+// Wird nur vom Ton-Dekoder-Faden benutzt, der es auch anlegt
+unsafe impl Send for Tempo {}
+
+impl Tempo {
+    pub fn neu(tempo: f64) -> Option<Tempo> {
+        let k = CString::new(atempo_kette(tempo)).ok()?;
+        let t = unsafe { ve_tempo_neu(k.as_ptr()) };
+        (!t.is_null()).then_some(Tempo(t))
+    }
+    /// Stereo-Frames einspeisen (verschraenkt)
+    pub fn rein(&mut self, daten: &[f32]) {
+        unsafe { ve_tempo_rein(self.0, daten.as_ptr(), (daten.len() / 2) as c_int) };
+    }
+    /// Ende: den Rest ausgeben lassen
+    pub fn ende(&mut self) {
+        unsafe { ve_tempo_rein(self.0, std::ptr::null(), 0) };
+    }
+    /// Fertigen Ton abholen (None = braucht mehr / Ende)
+    pub fn raus(&mut self) -> Option<Vec<f32>> {
+        let mut t = std::ptr::null_mut();
+        match unsafe { ve_tempo_raus(self.0, &mut t) } {
+            0 => unsafe {
+                let r = &*t;
+                let d = std::slice::from_raw_parts(r.daten, r.frames.max(0) as usize * 2).to_vec();
+                ve_ton_frei(t);
+                Some(d)
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Tempo {
+    fn drop(&mut self) {
+        unsafe { ve_tempo_frei(self.0) }
     }
 }

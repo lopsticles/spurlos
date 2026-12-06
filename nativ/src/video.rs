@@ -18,12 +18,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 
 use crate::ff::VeBild;
+use crate::projekt::{BildEinst, HELL_MAX};
 
 const SHADER: &str = r#"
 cbuffer P : register(b0) {
     float4 bereich;   // y-Versatz, y-Umfang, c-Versatz, c-Umfang (in Codewerten)
     float4 koeff;     // R = Y + a*Cr; G = Y - b*Cb - c*Cr; B = Y + d*Cb
     float4 sonst;     // Skala (Codewert je 1.0), Drehung (0..3), HDR (0/1 PQ/2 HLG), Spitze (x 100 cd/m2)
+    float4 anpass;    // Helligkeit (Anteil des Codebereichs), Kontrast, Saettigung, Mitte (Codewert, 0 = aus)
+    float4 ausschn;   // sichtbarer Bereich im gedrehten Bild: x, y, Breite, Hoehe (0..1)
 };
 Texture2D<float>  ty : register(t0);
 Texture2D<float2> tc : register(t1);
@@ -64,21 +67,33 @@ float3 bt709_oetf(float3 l) {
     return lerp(4.5 * l, 1.099 * pow(l, 0.45) - 0.099, step(0.018, l));
 }
 
+// Helligkeit/Kontrast/Saettigung auf Codewerten - dieselbe Formel wie der Export:
+// lutyuv y=(val-M)*k+M+h*2M, u/v=(val-M)*s+M (M = 128 bzw. 512), geklemmt auf 0 .. 2M-1
+void anpassen(inout float y, inout float2 c, float mitte) {
+    float voll = 2.0 * mitte;
+    y = clamp((y - mitte) * anpass.y + mitte + anpass.x * voll, 0, voll - 1);
+    c = clamp((c - mitte) * anpass.z + mitte, 0, voll - 1);
+}
+
 float4 ps(V i) : SV_Target {
-    float2 u = i.uv;
+    float2 u = ausschn.xy + i.uv * ausschn.zw;
     float2 q = u;
     int dreh = (int)sonst.y;
     if (dreh == 1)      q = float2(u.y, 1 - u.x);   // im Uhrzeigersinn (Display-Matrix -90)
     else if (dreh == 2) q = float2(1 - u.y, u.x);   // gegen den Uhrzeigersinn (+90)
     else if (dreh == 3) q = 1 - u;
 
-    float  y = (ty.Sample(abt, q) * sonst.x - bereich.x) / bereich.y;
-    float2 c = (tc.Sample(abt, q) * sonst.x - bereich.z) / bereich.w;
+    int hdr = (int)sonst.z;
+    float  yc = ty.Sample(abt, q) * sonst.x;
+    float2 cc = tc.Sample(abt, q) * sonst.x;
+    // SDR: direkt auf den Codewerten der Quelle (wie der Export vor dem Skalieren)
+    if (anpass.w > 0 && hdr == 0) anpassen(yc, cc, anpass.w);
+    float  y = (yc - bereich.x) / bereich.y;
+    float2 c = (cc - bereich.z) / bereich.w;
     float3 rgb = float3(y + koeff.x * c.y,
                         y - koeff.y * c.x - koeff.z * c.y,
                         y + koeff.w * c.x);
 
-    int hdr = (int)sonst.z;
     if (hdr != 0) {
         // Wie der Export (zscale npl=100 + tonemap=hable:desat=0), damit die
         // Vorschau dem fertigen Video entspricht. Linear: 1.0 = 100 cd/m2.
@@ -99,6 +114,17 @@ float4 ps(V i) : SV_Target {
         float m = max(max(l.r, l.g), l.b);
         float k = (m > 1e-6) ? hable(m) / hable(sonst.w) / m : 0;
         rgb = bt709_oetf(l * k);
+        if (anpass.w > 0) {
+            // Der Export passt HDR erst nach dem Abbilden an: BT.709, 8 Bit, begrenzt
+            rgb = saturate(rgb);
+            float yl = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+            float  y8 = 16 + 219 * yl;
+            float2 c8 = float2(128 + 224 * (rgb.b - yl) / 1.8556, 128 + 224 * (rgb.r - yl) / 1.5748);
+            anpassen(y8, c8, 128);
+            yl = (y8 - 16) / 219;
+            float2 cn = (c8 - 128) / 224;
+            rgb = float3(yl + 1.5748 * cn.y, yl - 0.1873 * cn.x - 0.4681 * cn.y, yl + 1.8556 * cn.x);
+        }
     }
     return float4(saturate(rgb), 1);
 }
@@ -110,6 +136,8 @@ struct Parameter {
     bereich: [f32; 4],
     koeff: [f32; 4],
     sonst: [f32; 4],
+    anpass: [f32; 4],
+    ausschn: [f32; 4],
 }
 
 struct Texturen {
@@ -285,13 +313,17 @@ impl VideoAnzeige {
         Ok(())
     }
 
-    /// Bild hochladen und in RGB umrechnen. `drehung` wie in medien.rs (Grad, -90/90/180).
-    pub fn hochladen(&mut self, d2d: &ID2D1DeviceContext, b: &crate::ff::Bild, drehung: i32) -> Result<()> {
+    /// Bild hochladen und in RGB umrechnen. `drehung` wie in medien.rs (Grad, -90/90/180,
+    /// Drehung der Datei); `einst` = Bildeinstellungen des Clips (eigene Drehung, Zuschnitt, Farbe).
+    pub fn hochladen(&mut self, d2d: &ID2D1DeviceContext, b: &crate::ff::Bild, drehung: i32, einst: &BildEinst) -> Result<()> {
+        let drehung = einst.gesamt_drehung(drehung);
         let quer = drehung.abs() == 90;
         let (zw, zh) = if quer { (b.hoehe as u32, b.breite as u32) } else { (b.breite as u32, b.hoehe as u32) };
+        let a = einst.ausschnitt();
+        let (zw, zh) = ((zw as f32 * a[2]).round() as u32, (zh as f32 * a[3]).round() as u32);
         self.ziel_pruefen(d2d, zw.max(1), zh.max(1))?;
         self.texturen_pruefen(b)?;
-        let param = parameter(b, drehung);
+        let param = parameter(b, drehung, einst);
         let tex = self.tex.as_ref().unwrap();
         unsafe {
             self.ctx.UpdateSubresource(&tex.y, 0, None, b.ebene(0).as_ptr() as *const _, b.zeile[0] as u32, 0);
@@ -357,7 +389,7 @@ const RANGE_JPEG: i32 = 2;
 const TRC_PQ: i32 = 16;
 const TRC_HLG: i32 = 18;
 
-fn parameter(b: &VeBild, drehung: i32) -> Parameter {
+fn parameter(b: &VeBild, drehung: i32, einst: &BildEinst) -> Parameter {
     let zehn = b.format == 1;
     let voll = b.bereich == RANGE_JPEG;
     // Codewert je 1.0 im Shader: 8 Bit = 255, P010 (10 Bit oben in 16 Bit) = 65535/64
@@ -389,7 +421,13 @@ fn parameter(b: &VeBild, drehung: i32) -> Parameter {
         TRC_HLG => 2.0,
         _ => 0.0,
     };
-    Parameter { bereich, koeff, sonst: [skala, dreh, hdr, 10.0] }
+    let mitte = if zehn { 512.0 } else { 128.0 };
+    let anpass = if einst.farbe_aktiv() {
+        [einst.helligkeit * HELL_MAX, einst.kontrast, einst.saettigung, mitte]
+    } else {
+        [0.0, 1.0, 1.0, 0.0]
+    };
+    Parameter { bereich, koeff, sonst: [skala, dreh, hdr, 10.0], anpass, ausschn: einst.ausschnitt() }
 }
 
 #[cfg(test)]
@@ -410,21 +448,21 @@ mod tests {
     #[test]
     fn bereiche_und_matrix() {
         // 8 Bit begrenzt, BT.709
-        let p = parameter(&bild(0, SPC_BT709, 1, 1, 1080), 0);
+        let p = parameter(&bild(0, SPC_BT709, 1, 1, 1080), 0, &BildEinst::default());
         assert_eq!(p.bereich, [16.0, 219.0, 128.0, 224.0]);
         assert!((p.koeff[0] - 1.5748).abs() < 1e-4);
         assert!((p.koeff[3] - 1.8556).abs() < 1e-4);
         // 10 Bit (P010), BT.2020, HLG
-        let p = parameter(&bild(1, SPC_BT2020_NCL, 1, TRC_HLG, 2160), -90);
+        let p = parameter(&bild(1, SPC_BT2020_NCL, 1, TRC_HLG, 2160), -90, &BildEinst::default());
         assert_eq!(p.bereich, [64.0, 876.0, 512.0, 896.0]);
         assert!((p.sonst[0] - 1023.984375).abs() < 1e-3);
         assert_eq!(p.sonst[1], 1.0); // im Uhrzeigersinn
         assert_eq!(p.sonst[2], 2.0); // HLG
         // unbekannte Matrix: SD -> BT.601, HD -> BT.709
-        assert!((parameter(&bild(0, 2, 1, 1, 480), 0).koeff[0] - 1.402).abs() < 1e-3);
-        assert!((parameter(&bild(0, 2, 1, 1, 720), 0).koeff[0] - 1.5748).abs() < 1e-4);
+        assert!((parameter(&bild(0, 2, 1, 1, 480), 0, &BildEinst::default()).koeff[0] - 1.402).abs() < 1e-3);
+        assert!((parameter(&bild(0, 2, 1, 1, 720), 0, &BildEinst::default()).koeff[0] - 1.5748).abs() < 1e-4);
         // voller Bereich (JPEG)
-        assert_eq!(parameter(&bild(0, SPC_SMPTE170M, RANGE_JPEG, 1, 480), 90).bereich, [0.0, 255.0, 128.0, 255.0]);
-        assert_eq!(parameter(&bild(0, SPC_SMPTE170M, RANGE_JPEG, 1, 480), 90).sonst[1], 2.0);
+        assert_eq!(parameter(&bild(0, SPC_SMPTE170M, RANGE_JPEG, 1, 480), 90, &BildEinst::default()).bereich, [0.0, 255.0, 128.0, 255.0]);
+        assert_eq!(parameter(&bild(0, SPC_SMPTE170M, RANGE_JPEG, 1, 480), 90, &BildEinst::default()).sonst[1], 2.0);
     }
 }

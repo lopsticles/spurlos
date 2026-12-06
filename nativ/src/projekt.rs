@@ -52,6 +52,65 @@ impl TonEinst {
     }
 }
 
+/// Bildeinstellungen eines Video-Clips (Stufe 4). Vorschau (Shader) und Export
+/// (lutyuv/transpose/crop) rechnen dieselbe Formel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BildEinst {
+    /// -1 .. 1, 0 = unveraendert (Versatz `helligkeit * HELL_MAX` des Codebereichs)
+    pub helligkeit: f32,
+    /// 0 .. 2, 1 = unveraendert (um die Mitte gespreizt)
+    pub kontrast: f32,
+    /// 0 .. 2, 1 = unveraendert (0 = Graustufen)
+    pub saettigung: f32,
+    /// Zusaetzliche Drehung in Vierteln im Uhrzeigersinn (0..3)
+    pub drehung: u8,
+    /// Zuschnitt als Anteil des (gedrehten) Bildes: links, oben, rechts, unten
+    pub zuschnitt: [f32; 4],
+}
+
+/// Groesster Helligkeitsversatz (Anteil des Codebereichs) bei Regler 100 %
+pub const HELL_MAX: f32 = 0.25;
+/// Hoechster Zuschnitt je Seite
+pub const ZUSCHNITT_MAX: f32 = 0.45;
+
+impl Default for BildEinst {
+    fn default() -> Self {
+        BildEinst { helligkeit: 0.0, kontrast: 1.0, saettigung: 1.0, drehung: 0, zuschnitt: [0.0; 4] }
+    }
+}
+
+impl BildEinst {
+    /// Farbe veraendert?
+    pub fn farbe_aktiv(&self) -> bool {
+        self.helligkeit.abs() > 1e-4 || (self.kontrast - 1.0).abs() > 1e-4 || (self.saettigung - 1.0).abs() > 1e-4
+    }
+    pub fn zuschnitt_aktiv(&self) -> bool {
+        self.zuschnitt.iter().any(|&z| z > 1e-4)
+    }
+    /// Sichtbarer Bereich (x, y, Breite, Hoehe) als Anteil des gedrehten Bildes
+    pub fn ausschnitt(&self) -> [f32; 4] {
+        let [l, o, r, u] = self.zuschnitt.map(|z| z.clamp(0.0, ZUSCHNITT_MAX));
+        [l, o, (1.0 - l - r).max(0.05), (1.0 - o - u).max(0.05)]
+    }
+    /// Gesamtdrehung in Grad wie `VideoInfo::drehung` (-90 = im Uhrzeigersinn),
+    /// aus der Drehung der Datei und der eigenen Drehung
+    pub fn gesamt_drehung(&self, datei: i32) -> i32 {
+        // in Viertel im Uhrzeigersinn umrechnen, addieren, zurueck
+        let datei_v = match datei {
+            -90 | 270 => 1,
+            180 | -180 => 2,
+            90 | -270 => 3,
+            _ => 0,
+        };
+        match (datei_v + self.drehung as i32) % 4 {
+            1 => -90,
+            2 => 180,
+            3 => 90,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
     pub id: u32,
@@ -60,11 +119,19 @@ pub struct Clip {
     pub ein: f64,
     pub aus: f64,
     pub ton: TonEinst,
+    pub bild: BildEinst,
+    /// Wiedergabetempo (1 = normal, TEMPO_MIN .. TEMPO_MAX). Die Tonhoehe bleibt.
+    pub tempo: f64,
 }
 
+/// Tempo-Grenzen (Vorschau und Export rechnen mit derselben atempo-Kette)
+pub const TEMPO_MIN: f64 = 0.25;
+pub const TEMPO_MAX: f64 = 4.0;
+
 impl Clip {
+    /// Dauer auf der Timeline
     pub fn dauer(&self) -> f64 {
-        self.aus - self.ein
+        (self.aus - self.ein) / self.tempo
     }
 }
 
@@ -80,11 +147,13 @@ pub struct TonClip {
     /// Tonspur (0 = erste unter dem Video)
     pub spur: usize,
     pub ton: TonEinst,
+    pub tempo: f64,
 }
 
 impl TonClip {
+    /// Dauer auf der Timeline
     pub fn dauer(&self) -> f64 {
-        self.aus - self.ein
+        (self.aus - self.ein) / self.tempo
     }
     pub fn ende(&self) -> f64 {
         self.start + self.dauer()
@@ -118,6 +187,8 @@ pub struct Projekt {
     pub version: u64,
     /// Steigt, wenn sich nur Lautstaerke/Blenden aendern (Player muss nicht neu)
     pub ton_version: u64,
+    /// Steigt, wenn sich nur Bildeinstellungen aendern (Player muss nicht neu)
+    pub bild_version: u64,
 }
 
 impl Projekt {
@@ -179,11 +250,13 @@ impl Projekt {
         30.0
     }
 
-    /// Projekt-Aufloesung: vom ersten Video (angezeigte Groesse, gerade Zahlen)
+    /// Projekt-Aufloesung: vom ersten Video (angezeigte Groesse, gerade Zahlen).
+    /// Ist dieses Video um 90° gedreht, wird das Projekt hoch- bzw. querkant.
     pub fn aufloesung(&self, medien: &[MedienInfo]) -> (u32, u32) {
         for c in &self.clips {
             if let Some(v) = medien.iter().find(|m| m.id == c.medien_id).and_then(|m| m.video.as_ref()) {
-                return (v.anzeige_breite & !1, v.anzeige_hoehe & !1);
+                let (w, h) = (v.anzeige_breite & !1, v.anzeige_hoehe & !1);
+                return if c.bild.drehung % 2 == 1 { (h, w) } else { (w, h) };
             }
         }
         (1920, 1080)
@@ -260,6 +333,8 @@ impl Projekt {
             ein: 0.0,
             aus: if m.art == Art::Bild { BILD_DAUER } else { r3(m.dauer) },
             ton: TonEinst::default(),
+            bild: BildEinst::default(),
+            tempo: 1.0,
         };
         let i = index.unwrap_or(self.clips.len()).min(self.clips.len());
         self.clips.insert(i, c);
@@ -283,7 +358,7 @@ impl Projekt {
     /// Teilt den Clip unter t. Liefert die ID des rechten Teils.
     pub fn teilen(&mut self, t: f64) -> Option<u32> {
         let Treffer { index, clip, start } = self.clip_bei(t)?;
-        let schnitt = r3(clip.ein + (t - start));
+        let schnitt = r3(clip.ein + (t - start) * clip.tempo);
         if schnitt - clip.ein < MIN_DAUER || clip.aus - schnitt < MIN_DAUER {
             return None;
         }
@@ -354,6 +429,43 @@ impl Projekt {
         }
     }
 
+    /// Bildeinstellungen setzen, ohne `merken()` (Regler: einmal beim Druecken merken).
+    /// Aendert nur `bild_version` - der Player muss nicht neu aufgebaut werden.
+    pub fn bild_setzen(&mut self, id: u32, b: BildEinst) {
+        if let Some(i) = self.index(id) {
+            if self.clips[i].bild != b {
+                self.clips[i].bild = b;
+                self.bild_version += 1;
+            }
+        }
+    }
+
+    /// Tempo eines Video- oder Ton-Clips setzen (mit `merken()`). Die Dauer auf der
+    /// Timeline aendert sich, der Quellbereich bleibt. Ein Ton-Clip, der dann einen
+    /// Nachbarn ueberlappen wuerde, bleibt unveraendert (false).
+    pub fn tempo_setzen(&mut self, id: u32, tempo: f64) -> bool {
+        let tempo = ((tempo.clamp(TEMPO_MIN, TEMPO_MAX)) * 100.0).round() / 100.0;
+        if let Some(i) = self.index(id) {
+            if self.clips[i].tempo == tempo {
+                return false;
+            }
+            self.merken();
+            self.clips[i].tempo = tempo;
+        } else if let Some(c) = self.ton_clip(id).copied() {
+            if c.tempo == tempo || !self.passt(c.spur, c.start, (c.aus - c.ein) / tempo, id) {
+                return false;
+            }
+            self.merken();
+            if let Some(t) = self.ton_clips.iter_mut().find(|t| t.id == id) {
+                t.tempo = tempo;
+            }
+        } else {
+            return false;
+        }
+        self.geaendert();
+        true
+    }
+
     /// Passt `[start, start+dauer)` auf `spur`, ohne andere Clips (ausser `ohne`) zu ueberlappen?
     pub fn passt(&self, spur: usize, start: f64, dauer: f64, ohne: u32) -> bool {
         self.ton_clips
@@ -382,7 +494,7 @@ impl Projekt {
         let spur = self.freie_spur(spur.min(TONSPUREN_MAX - 1), start, dauer, 0)?;
         self.merken();
         self.naechste_id += 1;
-        let c = TonClip { id: self.naechste_id, medien_id: m.id, ein: 0.0, aus: dauer, start, spur, ton: TonEinst::default() };
+        let c = TonClip { id: self.naechste_id, medien_id: m.id, ein: 0.0, aus: dauer, start, spur, ton: TonEinst::default(), tempo: 1.0 };
         self.ton_clips.push(c);
         self.geaendert();
         Some(c.id)
@@ -401,7 +513,7 @@ impl Projekt {
         let spur = self.freie_spur(0, start, c.dauer(), 0)?;
         self.merken();
         self.naechste_id += 1;
-        let t = TonClip { id: self.naechste_id, medien_id: c.medien_id, ein: c.ein, aus: c.aus, start, spur, ton: c.ton };
+        let t = TonClip { id: self.naechste_id, medien_id: c.medien_id, ein: c.ein, aus: c.aus, start, spur, ton: c.ton, tempo: c.tempo };
         self.ton_clips.push(t);
         self.clips[i].ton.stumm = true;
         self.geaendert();
@@ -432,13 +544,13 @@ impl Projekt {
         let mut ein = r3(ein.min(aus - MIN_DAUER).max(0.0));
         let aus = r3(aus.max(ein + MIN_DAUER).min(max));
         // Start verschiebt sich mit dem linken Rand, nicht unter 0
-        let mut start = c.start + (ein - c.ein);
+        let mut start = c.start + (ein - c.ein) / c.tempo;
         if start < 0.0 {
-            ein -= start;
+            ein -= start * c.tempo;
             start = 0.0;
         }
         let start = r3(start);
-        if !self.passt(c.spur, start, aus - ein, id) || (c.ein == ein && c.aus == aus) {
+        if !self.passt(c.spur, start, (aus - ein) / c.tempo, id) || (c.ein == ein && c.aus == aus) {
             return;
         }
         if let Some(t) = self.ton_clips.iter_mut().find(|t| t.id == id) {
@@ -452,7 +564,7 @@ impl Projekt {
     /// Ton-Clip bei Timeline-Zeit t teilen. Liefert die ID des rechten Teils.
     pub fn ton_teilen(&mut self, id: u32, t: f64) -> Option<u32> {
         let c = self.ton_clip(id).copied()?;
-        let schnitt = r3(c.ein + (t - c.start));
+        let schnitt = r3(c.ein + (t - c.start) * c.tempo);
         if schnitt - c.ein < MIN_DAUER || c.aus - schnitt < MIN_DAUER {
             return None;
         }
@@ -461,7 +573,7 @@ impl Projekt {
         let rechts = TonClip {
             id: self.naechste_id,
             ein: schnitt,
-            start: r3(c.start + (schnitt - c.ein)),
+            start: r3(c.start + (schnitt - c.ein) / c.tempo),
             ton: TonEinst { einblenden: 0.0, ..c.ton },
             ..c
         };
@@ -516,6 +628,7 @@ mod tests {
                 bit_tiefe: 8,
                 hdr: None,
                 bt2020: false,
+                matrix_unbekannt: false,
                 bitrate: None,
             }),
             audio: None,
@@ -678,6 +791,53 @@ mod tests {
         assert_eq!(p.version, v);
         assert_eq!(p.ton_version, 1);
         assert_eq!(p.clip(id).map(|c| c.ton), Some(t));
+    }
+
+    #[test]
+    fn tempo_dauer_teilen_abtrennen() {
+        let video = mit_ton(m(1, Art::Video, 10.0, false));
+        let musik = mit_ton(m(2, Art::Audio, 30.0, false));
+        let medien = vec![video.clone(), musik.clone()];
+        let mut p = Projekt::default();
+        let a = p.einfuegen(&video, None).unwrap();
+        p.einfuegen(&video, None).unwrap();
+
+        // 2x: 10 s Quelle -> 5 s Timeline; Undo
+        assert!(p.tempo_setzen(a, 2.0));
+        assert_eq!(p.dauer(), 15.0);
+        assert_eq!(p.start(1), 5.0);
+        assert!(!p.tempo_setzen(a, 2.0), "unveraendert = kein Schritt");
+        p.rueckgaengig();
+        assert_eq!(p.dauer(), 20.0);
+        p.wiederholen();
+
+        // Grenzen
+        p.tempo_setzen(a, 9.0);
+        assert_eq!(p.clip(a).unwrap().tempo, TEMPO_MAX);
+        p.tempo_setzen(a, 0.5);
+        assert_eq!(p.clip(a).unwrap().dauer(), 20.0);
+
+        // Teilen bei Timeline 4 s = Quelle 2 s
+        let r = p.teilen(4.0).unwrap();
+        assert_eq!((p.clips[0].aus, p.clip(r).unwrap().ein), (2.0, 2.0));
+        assert_eq!(p.clip(r).unwrap().tempo, 0.5);
+        assert_eq!(p.dauer(), 30.0);
+
+        // Abtrennen nimmt das Tempo mit, gleiche Laenge auf der Tonspur
+        let t = p.ton_abtrennen(r, &medien).unwrap();
+        let tc = *p.ton_clip(t).unwrap();
+        assert_eq!((tc.start, tc.tempo, tc.dauer()), (4.0, 0.5, 16.0));
+        // Ton-Clip teilen bei Timeline 8 s = 2 s Quelle nach seinem ein
+        let t2 = p.ton_teilen(t, 8.0).unwrap();
+        let rc = *p.ton_clip(t2).unwrap();
+        assert_eq!((rc.ein, rc.start), (4.0, 8.0));
+
+        // Musik dahinter; der erste Teil darf nicht in sie hineinwachsen
+        let mu = p.ton_einfuegen(&musik, 20.0, tc.spur).unwrap();
+        assert_eq!(p.ton_clip(mu).unwrap().spur, tc.spur);
+        assert!(!p.tempo_setzen(t2, 0.25), "wuerde die Musik ueberlappen");
+        assert!(p.tempo_setzen(t2, 1.0));
+        assert_eq!(p.ton_clip(t2).unwrap().dauer(), 6.0);
     }
 
     #[test]

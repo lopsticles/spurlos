@@ -10,7 +10,7 @@ fn main() {
     let aus = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ff = wurzel.join("ffmpeg");
 
-    const QUELLEN: [&str; 2] = ["ffbruecke", "wiedergabe"];
+    const QUELLEN: [&str; 3] = ["ffbruecke", "wiedergabe", "tempo"];
     for q in QUELLEN {
         println!("cargo:rerun-if-changed=bruecke/{q}.c");
     }
@@ -59,7 +59,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", aus.display());
     println!("cargo:rustc-link-lib=static=ffbruecke");
     println!("cargo:rustc-link-search=native={}", ff.join("lib").display());
-    for b in ["avformat", "avcodec", "avutil", "swscale", "swresample"] {
+    for b in ["avformat", "avcodec", "avfilter", "avutil", "swscale", "swresample"] {
         println!("cargo:rustc-link-lib=dylib={b}");
     }
 

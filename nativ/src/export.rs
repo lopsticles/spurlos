@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use crate::dekoder::{sperren, Weck};
 use crate::medien::{Art, MedienInfo};
-use crate::projekt::TonEinst;
+use crate::ff::atempo_kette;
+use crate::projekt::{BildEinst, TonEinst, HELL_MAX, TEMPO_MAX, TEMPO_MIN};
 
 /// Kein Konsolenfenster fuer ffmpeg
 const OHNE_FENSTER: u32 = 0x0800_0000;
@@ -93,6 +94,19 @@ pub struct ExportClip {
     pub ein: f64,
     pub aus: f64,
     pub ton: TonEinst,
+    pub bild: BildEinst,
+    /// Tempo (1 = normal)
+    pub tempo: f64,
+}
+
+impl ExportClip {
+    /// Dauer auf der Timeline (Fotos haben kein Tempo)
+    pub fn dauer(&self) -> f64 {
+        (self.aus - self.ein) / self.tempo_wirksam()
+    }
+    pub fn tempo_wirksam(&self) -> f64 {
+        if self.info.art == Art::Bild { 1.0 } else { self.tempo }
+    }
 }
 
 /// Clip auf einer Tonspur
@@ -104,6 +118,7 @@ pub struct ExportTonClip {
     /// Beginn auf der Timeline
     pub start: f64,
     pub ton: TonEinst,
+    pub tempo: f64,
 }
 
 #[derive(Clone)]
@@ -141,6 +156,9 @@ pub fn pruefen(a: &Auftrag) -> Result<(), String> {
         if !(c.ein.is_finite() && c.aus.is_finite()) || c.ein < 0.0 || c.aus - c.ein < 0.001 {
             return Err("Ungültige Clip-Zeiten".into());
         }
+        if !(TEMPO_MIN - 1e-9..=TEMPO_MAX + 1e-9).contains(&c.tempo) {
+            return Err(format!("Ungültiges Tempo {}", c.tempo));
+        }
         if c.info.art != Art::Bild && c.aus > c.info.dauer + 0.5 {
             return Err(format!("Clip reicht über das Ende von {}", c.info.name));
         }
@@ -167,8 +185,11 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     let mut verkettung = String::new();
 
     for (i, clip) in a.clips.iter().enumerate() {
-        let dauer = clip.aus - clip.ein;
+        // dauer = auf der Timeline, quelle = gelesener Bereich der Datei
         let bild = clip.info.art == Art::Bild;
+        let tempo = clip.tempo_wirksam();
+        let quelle = clip.aus - clip.ein;
+        let dauer = quelle / tempo;
 
         args.push("-protocol_whitelist".into());
         args.push("file".into());
@@ -182,7 +203,7 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
                 args.push("-hwaccel".into());
                 args.push(if dek == Dekodierung::Schnell { "d3d11va" } else { "d3d12va" }.into());
             }
-            for x in ["-ss".to_string(), zeit(clip.ein), "-t".into(), zeit(dauer)] {
+            for x in ["-ss".to_string(), zeit(clip.ein), "-t".into(), zeit(quelle)] {
                 args.push(x.into());
             }
         }
@@ -190,8 +211,16 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
         args.push(clip.info.pfad.clone().into_os_string());
 
         // --- Bild: auf Projektgroesse einpassen, feste Bildrate (Android-VFR!)
-        let mut v = format!("[{i}:v:0]setpts=PTS-STARTPTS,");
+        let mut v = format!("[{i}:v:0]setpts={},", pts_tempo(tempo));
         let clip_hdr = clip.info.video.as_ref().and_then(|v| v.hdr);
+        // Ohne Farbmatrix in der Datei nimmt ffmpeg immer BT.601 an. Wie die Vorschau
+        // (und uebliche Player) raten: ab HD BT.709, darunter BT.601.
+        if let (Some(vi), Art::Video, None) = (&clip.info.video, clip.info.art, clip_hdr) {
+            if vi.matrix_unbekannt {
+                let m = if vi.hoehe >= 720 || vi.breite >= 1280 { "bt709" } else { "smpte170m" };
+                v.push_str(&format!("setparams=colorspace={m},"));
+            }
+        }
         if let (Some(art), false) = (clip_hdr, a.hdr_behalten) {
             // zscale braucht die Farbangaben am Bild selbst, sonst "no path between
             // colorspaces" (tin=/pin= reichen nicht). Handy-HDR ist immer BT.2020.
@@ -202,6 +231,7 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
                  tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,"
             ));
         }
+        v.push_str(&bild_filter(&clip.bild, a.hdr_behalten));
         v.push_str(&format!(
             "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,\
              pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,\
@@ -214,9 +244,10 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
         if clip.info.audio.is_some() && !bild && !clip.ton.stumm {
             graph.push(format!(
                 "[{i}:a:0]aresample=48000:async=1:first_pts=0,\
-                 {m}aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 {m}aformat=sample_fmts=fltp:channel_layouts=stereo,{tp}\
                  apad=whole_dur={d},atrim=duration={d},asetpts=PTS-STARTPTS{t}[a{i}]",
                 m = mono_zu_stereo(&clip.info),
+                tp = tempo_filter(tempo),
                 d = zeit(dauer),
                 t = ton_filter(&clip.ton, dauer)
             ));
@@ -234,25 +265,26 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     // --- Tonspuren: eigene Eingaben (nur Ton), an ihre Stelle versetzt, dazugemischt
     let mut ton_marken = String::new();
     let n = a.clips.len();
-    let gesamt: f64 = a.clips.iter().map(|c| c.aus - c.ein).sum();
+    let gesamt: f64 = a.clips.iter().map(ExportClip::dauer).sum();
     let mut j = 0;
     for tc in &a.ton_clips {
         // Was hinter dem Ende der Hauptspur liegt, entfaellt (die Hauptspur bestimmt die Laenge)
-        let dauer = (tc.aus - tc.ein).min(gesamt - tc.start);
+        let dauer = ((tc.aus - tc.ein) / tc.tempo).min(gesamt - tc.start);
         if tc.ton.stumm || tc.info.audio.is_none() || dauer < 0.01 {
             continue;
         }
-        for x in ["-protocol_whitelist".to_string(), "file".into(), "-vn".into(), "-ss".into(), zeit(tc.ein), "-t".into(), zeit(dauer), "-i".into()] {
+        for x in ["-protocol_whitelist".to_string(), "file".into(), "-vn".into(), "-ss".into(), zeit(tc.ein), "-t".into(), zeit(dauer * tc.tempo), "-i".into()] {
             args.push(x.into());
         }
         args.push(tc.info.pfad.clone().into_os_string());
         let ms = (tc.start * 1000.0).round() as u64;
         graph.push(format!(
             "[{k}:a:0]aresample=48000:async=1:first_pts=0,\
-             {m}aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             {m}aformat=sample_fmts=fltp:channel_layouts=stereo,{tp}\
              atrim=duration={d},asetpts=PTS-STARTPTS{t},adelay=delays={ms}:all=1[t{j}]",
             k = n + j,
             m = mono_zu_stereo(&tc.info),
+            tp = tempo_filter(tc.tempo),
             d = zeit(dauer),
             t = ton_filter(&tc.ton, dauer)
         ));
@@ -346,6 +378,49 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     args
 }
 
+/// Eigene Drehung, Zuschnitt und Farbe eines Clips (leer, wenn nichts zu tun ist).
+/// Laeuft nach der automatischen Drehung (Datei) und dem HDR-Abbilden, vor dem
+/// Einpassen - Ränder bleiben schwarz. Farbe: dieselbe Formel wie der Shader.
+fn bild_filter(b: &BildEinst, hdr_behalten: bool) -> String {
+    let mut f = String::new();
+    match b.drehung % 4 {
+        1 => f.push_str("transpose=clock,"),
+        2 => f.push_str("hflip,vflip,"),
+        3 => f.push_str("transpose=cclock,"),
+        _ => {}
+    }
+    if b.zuschnitt_aktiv() {
+        let [x, y, bw, bh] = b.ausschnitt();
+        f.push_str(&format!(
+            "crop=w=trunc(iw*{bw:.5}/2)*2:h=trunc(ih*{bh:.5}/2)*2:x=trunc(iw*{x:.5}/2)*2:y=trunc(ih*{y:.5}/2)*2,"
+        ));
+    }
+    if b.farbe_aktiv() {
+        // lutyuv kann 10 Bit (eq nur 8 Bit) - "HDR behalten" bleibt verlustfrei
+        let fmt = if hdr_behalten { "yuv420p10le" } else { "yuv420p" };
+        // Feste Mitte/Umfang je Bittiefe: lutyuv setzt `maxval` bei TV-Bereich auf 235,
+        // geklemmt wird nur auf 0..255 bzw. 0..1023 (der Shader ebenso).
+        let (m, voll) = if hdr_behalten { (512, 1024) } else { (128, 256) };
+        f.push_str(&format!(
+            "format={fmt},lutyuv=y='(val-{m})*{k:.4}+{m}+{o:.3}':u='(val-{m})*{s:.4}+{m}':v='(val-{m})*{s:.4}+{m}',",
+            k = b.kontrast,
+            s = b.saettigung,
+            o = b.helligkeit * HELL_MAX * voll as f32
+        ));
+    }
+    f
+}
+
+/// Zeitstempel fuer das Bild bei Tempo != 1 (schneller = kuerzere Abstaende)
+fn pts_tempo(tempo: f64) -> String {
+    if (tempo - 1.0).abs() < 1e-6 { "PTS-STARTPTS".into() } else { format!("(PTS-STARTPTS)/{tempo:.6}") }
+}
+
+/// atempo-Kette mit Komma dahinter (leer bei Tempo 1) - dieselbe wie in der Vorschau
+fn tempo_filter(tempo: f64) -> String {
+    if (tempo - 1.0).abs() < 1e-6 { String::new() } else { format!("{},", atempo_kette(tempo)) }
+}
+
 /// Mono auf beide Kanaele in voller Lautstaerke (der Standard-Hochmischer nimmt -3 dB)
 fn mono_zu_stereo(m: &MedienInfo) -> &'static str {
     if m.audio.as_ref().is_some_and(|a| a.kanaele == 1) { "pan=stereo|c0=c0|c1=c0," } else { "" }
@@ -407,7 +482,7 @@ pub struct Export {
 
 impl Export {
     pub fn starten(a: Auftrag, ffmpeg: PathBuf, weck: Weck) -> Export {
-        let gesamt: f64 = a.clips.iter().map(|c| c.aus - c.ein).sum();
+        let gesamt: f64 = a.clips.iter().map(ExportClip::dauer).sum();
         let stand = Arc::new(Mutex::new(Stand {
             phase: Phase::Vorbereiten,
             anteil: 0.0,
@@ -624,6 +699,7 @@ mod tests {
                 bit_tiefe: 8,
                 hdr,
                 bt2020: hdr.is_some(),
+                matrix_unbekannt: false,
                 bitrate: None,
             }),
             audio: audio.then(|| AudioInfo { codec: "aac".into(), kanaele: 2, abtastrate: 48000 }),
@@ -632,7 +708,7 @@ mod tests {
 
     fn auftrag(clips: Vec<MedienInfo>) -> Auftrag {
         Auftrag {
-            clips: clips.into_iter().enumerate().map(|(i, info)| ExportClip { info, ein: i as f64, aus: i as f64 + 2.5, ton: TonEinst::default() }).collect(),
+            clips: clips.into_iter().enumerate().map(|(i, info)| ExportClip { info, ein: i as f64, aus: i as f64 + 2.5, ton: TonEinst::default(), bild: BildEinst::default(), tempo: 1.0 }).collect(),
             ton_clips: Vec::new(),
             breite: 1920,
             hoehe: 1080,
@@ -707,6 +783,7 @@ mod tests {
             aus: 60.0,
             start: 1.5,
             ton: TonEinst { lautstaerke: 0.8, ..TonEinst::default() },
+            tempo: 1.0,
         });
         let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
         let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
@@ -719,6 +796,24 @@ mod tests {
     }
 
     #[test]
+    fn bild_drehen_zuschneiden_farbe() {
+        let mut a = auftrag(vec![info(Art::Video, true, None), info(Art::Video, true, None)]);
+        a.clips[0].bild = BildEinst { helligkeit: 0.4, kontrast: 1.2, saettigung: 0.0, drehung: 1, zuschnitt: [0.1, 0.0, 0.1, 0.2] };
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        let v0 = g.split(';').find(|t| t.starts_with("[0:v:0]")).unwrap();
+        let (dreh, crop, lut, scale) =
+            (v0.find("transpose=clock").unwrap(), v0.find("crop=").unwrap(), v0.find("lutyuv=").unwrap(), v0.find("scale=").unwrap());
+        assert!(dreh < crop && crop < lut && lut < scale, "Reihenfolge: {v0}");
+        assert!(v0.contains("crop=w=trunc(iw*0.80000/2)*2:h=trunc(ih*0.80000/2)*2:x=trunc(iw*0.10000/2)*2:y=trunc(ih*0.00000/2)*2"), "{v0}");
+        assert!(v0.contains("format=yuv420p,lutyuv=y='(val-128)*1.2000+128+25.600'"), "{v0}");
+        assert!(v0.contains("u='(val-128)*0.0000+128'"));
+        // unveraenderter Clip: keine Filter
+        let v1 = g.split(';').find(|t| t.starts_with("[1:v:0]")).unwrap();
+        assert!(!v1.contains("lutyuv") && !v1.contains("crop") && !v1.contains("transpose"));
+    }
+
+    #[test]
     fn mono_volle_lautstaerke() {
         let mut a = auftrag(vec![info(Art::Video, true, None), info(Art::Video, true, None)]);
         a.clips[0].info.audio.as_mut().unwrap().kanaele = 1;
@@ -726,6 +821,28 @@ mod tests {
         let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
         assert!(g.contains("[0:a:0]aresample=48000:async=1:first_pts=0,pan=stereo|c0=c0|c1=c0,aformat"), "{g}");
         assert!(g.contains("[1:a:0]aresample=48000:async=1:first_pts=0,aformat"), "Stereo unveraendert");
+    }
+
+    #[test]
+    fn tempo_bild_und_ton() {
+        let mut a = auftrag(vec![info(Art::Video, true, None), info(Art::Bild, false, None)]);
+        a.clips[0].tempo = 2.0; // 2,5 s Quelle -> 1,25 s
+        a.clips[1].tempo = 2.0; // Foto: Tempo wirkungslos
+        a.ton_clips.push(ExportTonClip { info: info(Art::Audio, true, None), ein: 0.0, aus: 60.0, start: 1.0, ton: TonEinst::default(), tempo: 0.3 });
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        // Quelle wird ganz gelesen, Timeline-Dauer halbiert
+        assert!(args.windows(4).any(|w| w == ["-ss", "0.000000", "-t", "2.500000"]), "{args:?}");
+        assert!(g.contains("[0:v:0]setpts=(PTS-STARTPTS)/2.000000,"), "{g}");
+        assert!(g.contains("trim=duration=1.250000"), "{g}");
+        assert!(g.contains("channel_layouts=stereo,atempo=2.000000,apad=whole_dur=1.250000"), "{g}");
+        assert!(g.contains("[1:v:0]setpts=PTS-STARTPTS,"), "Foto ohne Tempo");
+        // Tonspur 0,3x: Kette 0,5 * 0,6; Hauptspur 1,25 + 2,5 = 3,75 s, ab 1 s -> 2,75 s = 0,825 s Quelle
+        assert!(g.contains("atempo=0.5,atempo=0.600000,atrim=duration=2.750000"), "{g}");
+        assert!(args.windows(2).any(|w| w == ["-t", "0.825000"]), "{args:?}");
+        let mut b = a.clone();
+        b.clips[0].tempo = 5.0;
+        assert!(pruefen(&b).is_err());
     }
 
     #[test]

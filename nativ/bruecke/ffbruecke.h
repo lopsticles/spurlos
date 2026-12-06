@@ -105,6 +105,14 @@ void ve_ton_frei(VeTon *t);
 /* Bildstrom abschalten (Ton-Clips, Wellenform). Nur vor dem ersten Lesen aufrufen. */
 void ve_quelle_nur_ton(VeQuelle *q);
 
+/* Tempo (Stufe 4b): atempo-Kette wie im Export, z. B. "atempo=0.5,atempo=0.75".
+ * Ein- und Ausgang 48 kHz float Stereo. Nur von einem Faden benutzen. */
+typedef struct VeTempo VeTempo;
+VeTempo *ve_tempo_neu(const char *kette);
+int ve_tempo_rein(VeTempo *t, const float *daten, int frames);
+int ve_tempo_raus(VeTempo *t, VeTon **ton);
+void ve_tempo_frei(VeTempo *t);
+
 /* Vorschaubilder (Filmstreifen): Software-Dekoder, nur Schluesselbilder.
  * bild: Schluesselbild an/vor `sek` als BGRA breite x hoehe (Zeilen ohne Luecke). 0 = ok. */
 VeQuelle *ve_vorschau_oeffnen(const char *pfad_utf8, char *fehler, int fehler_groesse);

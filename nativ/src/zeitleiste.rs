@@ -261,7 +261,9 @@ impl Zeitleiste {
             Some(Ziehen::Trim { id, links, ein0, aus0, x0 }) => {
                 if let Some(i) = p.index(id) {
                     let start = p.start(i);
-                    let dt = ((mx - x0) / self.pps) as f64;
+                    // Mausweg (Timeline) in Quellzeit umrechnen
+                    let tempo = p.clips[i].tempo;
+                    let dt = ((mx - x0) / self.pps) as f64 * tempo;
                     let medien_id = p.clips[i].medien_id;
                     if links {
                         p.trimmen(id, ein0 + dt, aus0, k.medien);
@@ -269,9 +271,9 @@ impl Zeitleiste {
                     } else {
                         let mut aus = aus0 + dt;
                         // rechte Kante rastet am Kopf ein
-                        let kante = start + (aus - ein0);
+                        let kante = start + (aus - ein0) / tempo;
                         if ((kante - k.kopf).abs() as f32) * self.pps < FANG {
-                            aus = k.kopf - start + ein0;
+                            aus = (k.kopf - start) * tempo + ein0;
                         }
                         p.trimmen(id, ein0, aus, k.medien);
                         aktionen.push(Aktion::TrimVorschau { medien_id, quellzeit: (p.clips[i].aus - 0.001).max(p.clips[i].ein) });
@@ -327,14 +329,15 @@ impl Zeitleiste {
                 }
             }
             Some(Ziehen::TonTrim { id, links, ein0, aus0, x0 }) => {
-                let dt = ((mx - x0) / self.pps) as f64;
+                let tempo = p.ton_clip(id).map_or(1.0, |c| c.tempo);
+                let dt = ((mx - x0) / self.pps) as f64 * tempo;
                 if links {
                     p.ton_trimmen(id, ein0 + dt, aus0, medien);
                 } else if let Some(c) = p.ton_clip(id).copied() {
                     let mut aus = aus0 + dt;
-                    let kante = c.start + (aus - c.ein);
+                    let kante = c.start + (aus - c.ein) / tempo;
                     if ((kante - k.kopf).abs() as f32) * self.pps < FANG {
-                        aus = k.kopf - c.start + c.ein;
+                        aus = (k.kopf - c.start) * tempo + c.ein;
                     }
                     p.ton_trimmen(id, c.ein, aus, medien);
                 }
@@ -505,7 +508,7 @@ impl Zeitleiste {
         let sicht = R::neu(cr.x.max(self.koerper.x), cr.y, (cr.rechts().min(self.koerper.rechts()) - cr.x.max(self.koerper.x)).max(0.0), cr.h);
         if let Some(w) = wellen.werte(c.medien_id) {
             g.clip(sicht);
-            welle_zeichnen(ui, cr.innen_xy(2.0, 4.0), sicht, &w, c.ein, c.aus, c.ton, Farbe::hex(0x6fb3ff).alpha(if c.ton.stumm { 0.3 } else { 0.85 }));
+            welle_zeichnen(ui, cr.innen_xy(2.0, 4.0), sicht, &w, c.ein, c.aus, c.tempo, c.ton, Farbe::hex(0x6fb3ff).alpha(if c.ton.stumm { 0.3 } else { 0.85 }));
             g.clip_ende();
         }
         // Blenden als Rampen andeuten
@@ -520,6 +523,7 @@ impl Zeitleiste {
         if cr.w > 30.0 {
             let m = medien.iter().find(|m| m.id == c.medien_id);
             let laut = if c.ton.stumm { " · stumm".to_string() } else if (c.ton.lautstaerke - 1.0).abs() > 0.005 { format!(" · {:.0} %", c.ton.lautstaerke * 100.0) } else { String::new() };
+            let laut = if (c.tempo - 1.0).abs() > 1e-6 { format!(" · {}{laut}", tempo_text(c.tempo)) } else { laut };
             let text = format!("{} · {}{laut}", m.map_or("?", |m| m.name.as_str()), dauer_text(c.dauer()));
             let (tw, _) = g.mass(&text, Stil::ui(10.0), 1000.0);
             let schild = R::neu(cr.x + 4.0, cr.y + 3.0, (tw + 10.0).min(cr.w - 8.0), 14.0);
@@ -582,7 +586,7 @@ impl Zeitleiste {
                 let erste = ((sicht.x - innen.x) / tw).floor().max(0.0);
                 let mut x = innen.x + erste * tw;
                 while x < sicht.rechts() {
-                    let tq = (c.ein + ((x - innen.x + tw / 2.0) / self.pps) as f64).min(c.aus);
+                    let tq = (c.ein + ((x - innen.x + tw / 2.0) / self.pps) as f64 * c.tempo).min(c.aus);
                     if let Some((bw, bh, j, bild)) = film.bild(c.medien_id, tq) {
                         g.bgra_zeichnen((c.medien_id, j), bw, bh, &bild, R::neu(x, innen.y, tw, innen.h));
                     }
@@ -599,13 +603,14 @@ impl Zeitleiste {
             if c.ton.stumm {
                 g.text("Ton aus", leiste.innen_xy(6.0, 0.0), Stil::ui(9.5), ui::LEISE);
             } else if let Some(w) = wellen.werte(c.medien_id) {
-                welle_zeichnen(ui, leiste, sicht, &w, c.ein, c.aus, c.ton, ui::AKZENT.alpha(0.8));
+                welle_zeichnen(ui, leiste, sicht, &w, c.ein, c.aus, c.tempo, c.ton, ui::AKZENT.alpha(0.8));
             }
             g.clip_ende();
         }
         // Name + Dauer
         if cr.w > 30.0 {
             let laut = if !c.ton.stumm && (c.ton.lautstaerke - 1.0).abs() > 0.005 { format!(" · {:.0} %", c.ton.lautstaerke * 100.0) } else { String::new() };
+            let laut = if (c.tempo - 1.0).abs() > 1e-6 { format!(" · {}{laut}", tempo_text(c.tempo)) } else { laut };
             let text = format!("{} · {}{laut}", m.map_or("?", |m| m.name.as_str()), dauer_text(c.dauer()));
             let (tw, _) = g.mass(&text, Stil::ui(10.5), 1000.0);
             let schild = R::neu(cr.x + 4.0, cr.y + 4.0, (tw + 10.0).min(cr.w - 8.0), 16.0);
@@ -650,6 +655,13 @@ impl Zeitleiste {
     }
 }
 
+/// Tempo als Text, z. B. "1,5×"
+pub fn tempo_text(t: f64) -> String {
+    let s = format!("{t:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{}×", s.replace('.', ","))
+}
+
 fn dauer_text(s: f64) -> String {
     let m = (s / 60.0).floor();
     let r = s - m * 60.0;
@@ -688,7 +700,8 @@ mod tests {
 /// Wellenform (Spitzenwerte je 10 ms) fuer den Quellbereich `ein..aus` in `r`,
 /// nur der sichtbare Teil. Hoehe folgt Lautstaerke und Blenden.
 #[allow(clippy::too_many_arguments)]
-fn welle_zeichnen(ui: &Ui, r: R, sicht: R, werte: &[u8], ein: f64, aus: f64, ton: crate::projekt::TonEinst, farbe: Farbe) {
+/// `tempo`: Blenden sind in Timeline-Sekunden angegeben
+fn welle_zeichnen(ui: &Ui, r: R, sicht: R, werte: &[u8], ein: f64, aus: f64, tempo: f64, ton: crate::projekt::TonEinst, farbe: Farbe) {
     let dauer = aus - ein;
     if dauer <= 0.0 || r.w <= 0.0 || werte.is_empty() {
         return;
@@ -707,7 +720,7 @@ fn welle_zeichnen(ui: &Ui, r: R, sicht: R, werte: &[u8], ein: f64, aus: f64, ton
             break;
         }
         let v = werte[ia..ib].iter().copied().max().unwrap_or(0) as f32 / 255.0;
-        let h = ((v * form.faktor(ta - ein, dauer)).min(1.0) * r.h / 2.0).max(0.5);
+        let h = ((v * form.faktor((ta - ein) / tempo, dauer / tempo)).min(1.0) * r.h / 2.0).max(0.5);
         ui.g.flaeche(R::neu(x, mitte - h, schritt - 0.6, 2.0 * h), farbe);
         x += schritt;
     }

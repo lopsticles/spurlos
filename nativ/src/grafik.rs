@@ -410,9 +410,9 @@ impl Grafik {
 
     /// Neues Videobild hochladen (vor `beginnen` aufrufen).
     /// false = das Bild liess sich nicht anzeigen
-    pub fn video_hochladen(&self, b: &crate::ff::Bild, drehung: i32) -> bool {
+    pub fn video_hochladen(&self, b: &crate::ff::Bild, drehung: i32, einst: &crate::projekt::BildEinst) -> bool {
         match self.video.borrow_mut().as_mut() {
-            Some(v) => match v.hochladen(&self.ctx, b, drehung) {
+            Some(v) => match v.hochladen(&self.ctx, b, drehung, einst) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("VideoEditor: Bild anzeigen: {e}");

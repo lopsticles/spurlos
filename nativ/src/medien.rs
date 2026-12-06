@@ -60,6 +60,8 @@ pub struct VideoInfo {
     pub bit_tiefe: u32,
     pub hdr: Option<&'static str>,
     pub bt2020: bool,
+    /// Keine Farbmatrix in der Datei: Vorschau und Export raten nach der Groesse
+    pub matrix_unbekannt: bool,
     pub bitrate: Option<u64>,
 }
 
@@ -107,6 +109,7 @@ pub fn analysieren(pfad: &Path, id: u32) -> Result<MedienInfo, String> {
             bit_tiefe: v.bit_tiefe,
             hdr: v.hdr,
             bt2020: v.bt2020,
+            matrix_unbekannt: v.matrix_unbekannt,
             bitrate: v.bitrate,
         }
     });

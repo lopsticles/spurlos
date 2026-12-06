@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::dekoder::{sperren, Dekodierer, Weck, Zaehler};
 use crate::ff::Bild;
-use crate::projekt::TonEinst;
+use crate::projekt::{BildEinst, TonEinst};
 
 // ---------------------------------------------------------------- Abschnitte
 
@@ -33,6 +33,10 @@ pub struct Segment {
     pub standbild: bool,
     /// Lautstaerke/Blenden des Clips (Anfangswert; live in `Steuer::ton`)
     pub ton: TonEinst,
+    /// Bildeinstellungen (Anfangswert; live in `Player::bild`)
+    pub bild: BildEinst,
+    /// Tempo (Quellsekunden je Timeline-Sekunde), Standbild: 1
+    pub tempo: f64,
 }
 
 /// Clip auf einer Tonspur: eigener Dekodierer, der nur Ton liest
@@ -44,27 +48,28 @@ pub struct TonAbschnitt {
     pub aus: f64,
     pub start: f64,
     pub ton: TonEinst,
+    pub tempo: f64,
 }
 
 impl TonAbschnitt {
     pub fn ende(&self) -> f64 {
-        self.start + self.aus - self.ein
+        self.start + (self.aus - self.ein) / self.tempo
     }
     pub fn quelle(&self, t: f64) -> f64 {
-        self.ein + (t - self.start).max(0.0)
+        self.ein + (t - self.start).max(0.0) * self.tempo
     }
 }
 
 impl Segment {
     pub fn ende(&self) -> f64 {
-        self.start + self.aus - self.ein
+        self.start + (self.aus - self.ein) / self.tempo
     }
     /// Quellzeit zur Timeline-Zeit t (Standbild: immer 0)
     pub fn quelle(&self, t: f64) -> f64 {
         if self.standbild {
             0.0
         } else {
-            self.ein + (t - self.start).max(0.0)
+            self.ein + (t - self.start).max(0.0) * self.tempo
         }
     }
     /// Timeline-Zeit zur Quellzeit q
@@ -72,7 +77,7 @@ impl Segment {
         if self.standbild {
             self.start
         } else {
-            self.start + q - self.ein
+            self.start + (q - self.ein) / self.tempo
         }
     }
 }
@@ -173,6 +178,10 @@ pub struct Player {
     scrub_wunsch: Option<f64>,
     pub am_ende: bool,
     pub stat: Statistik,
+    /// Bildeinstellungen je Abschnitt (live aenderbar, nur UI-Faden)
+    bild: Vec<BildEinst>,
+    /// Einstellungen geaendert: angezeigtes Bild neu umrechnen
+    neu_zeichnen: bool,
 }
 
 /// Zeitmessung fuer die Fehlersuche (VIDEOEDITOR_MESSEN), Ausgabe alle 2 s auf stderr
@@ -260,7 +269,10 @@ impl Player {
             mess: std::env::var("VIDEOEDITOR_MESSEN").ok().map(|_| Messung::default()),
             am_ende: false,
             stat: Statistik { gezeigt: 0, verworfen: 0, av_abstand: 0.0 },
+            bild: Vec::new(),
+            neu_zeichnen: false,
         };
+        p.bild = p.s.segmente.iter().map(|x| x.bild).collect();
         p.pflegen(t);
         p
     }
@@ -298,6 +310,7 @@ impl Player {
                         seg.quell_dauer,
                         ziel,
                         false,
+                        seg.tempo,
                         self.s.weck.clone(),
                         self.s.z.clone(),
                     )));
@@ -318,6 +331,7 @@ impl Player {
                     c.quell_dauer,
                     c.quelle(t),
                     true,
+                    c.tempo,
                     self.s.weck.clone(),
                     self.s.z.clone(),
                 )));
@@ -326,6 +340,14 @@ impl Player {
                     wegwerfen(x);
                 }
             }
+        }
+    }
+
+    /// Bildeinstellungen live aendern (Regler): das angezeigte Bild wird neu umgerechnet
+    pub fn bild_setzen(&mut self, bild: Vec<BildEinst>) {
+        if bild.len() == self.s.segmente.len() && bild != self.bild {
+            self.bild = bild;
+            self.neu_zeichnen = true;
         }
     }
 
@@ -460,7 +482,7 @@ impl Player {
     /// Vor jedem Bild (UI-Faden): faelliges Bild bestimmen. `hochladen` bekommt das
     /// Bild und seine Drehung, wenn ein neues angezeigt werden soll. `toleranz` =
     /// halbes Bildschirm-Intervall. Liefert true, wenn laufend gezeichnet werden muss.
-    pub fn bild_waehlen(&mut self, toleranz: f64, hochladen: impl FnOnce(&Bild, i32)) -> bool {
+    pub fn bild_waehlen(&mut self, toleranz: f64, hochladen: impl FnOnce(&Bild, i32, &BildEinst)) -> bool {
         let s = self.s.clone();
         if let Some(m) = &mut self.mess {
             m.runde(&s.z);
@@ -482,7 +504,7 @@ impl Player {
         if let Some(d) = s.dek(k) {
             let mut b = sperren(&d.g.bilder);
             if laeuft && !seg.standbild {
-                while b.v.len() >= 2 && b.v[1].pts <= q + toleranz && b.v[1].pts < seg.aus {
+                while b.v.len() >= 2 && b.v[1].pts <= q + toleranz * seg.tempo && b.v[1].pts < seg.aus {
                     if let Some(alt) = b.v.pop_front() {
                         if !alt.gezeigt {
                             self.stat.verworfen += 1;
@@ -496,9 +518,10 @@ impl Player {
             }
             if let Some(f) = b.v.front_mut() {
                 let neues = self.angezeigt.is_none_or(|a| a.2 != k);
-                if (!f.gezeigt || neues) && (!laeuft || seg.standbild || f.pts <= q + toleranz) {
+                if (!f.gezeigt || neues || self.neu_zeichnen) && (!laeuft || seg.standbild || f.pts <= q + toleranz * seg.tempo) {
                     let t0 = Instant::now();
-                    hochladen(&f.bild, seg.drehung);
+                    hochladen(&f.bild, seg.drehung, self.bild.get(k).unwrap_or(&seg.bild));
+                    self.neu_zeichnen = false;
                     if let Some(m) = &mut self.mess {
                         let us = t0.elapsed().as_micros() as u64;
                         m.hoch_us += us;
@@ -509,7 +532,7 @@ impl Player {
                     self.stat.gezeigt += 1;
                     let zeit = if seg.standbild { t } else { seg.timeline(f.pts) };
                     self.stat.av_abstand = if laeuft { zeit - t } else { 0.0 };
-                    neu = Some((zeit, f.dauer));
+                    neu = Some((zeit, f.dauer / seg.tempo));
                 }
             }
             drop(b);
@@ -588,6 +611,8 @@ mod tests {
             aus,
             start,
             drehung: 0,
+            bild: BildEinst::default(),
+            tempo: 1.0,
             standbild,
             ton: TonEinst::default(),
         };

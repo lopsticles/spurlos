@@ -18,7 +18,7 @@ use crate::wellenform::Wellenform;
 use crate::grafik::{Farbe, Grafik, Stil, R};
 use crate::medien::{self, Art, Bibliothek, MedienInfo};
 use crate::player::{Player, Segment, TonAbschnitt};
-use crate::projekt::TonEinst;
+use crate::projekt::{BildEinst, TonEinst, ZUSCHNITT_MAX};
 use crate::projekt::Projekt;
 use crate::ui::{self, sym, KnopfArt, ReglerPhase, Taste, Ui};
 use crate::zeitleiste::{Aktion, Kontext, Zeitleiste};
@@ -83,10 +83,17 @@ pub struct App {
     /// Position auf der Timeline
     kopf: f64,
     modus: Modus,
+    reiter: Reiter,
+    /// Tempo-Regler wird gezogen: (Clip, Tempo) - erst beim Loslassen anwenden,
+    /// weil jede Tempo-Aenderung die Timeline (und den Player) neu aufbaut
+    tempo_zug: Option<(u32, f64)>,
+    /// Tempo liess sich nicht setzen (Ton-Clip wuerde den Nachbarn ueberlappen)
+    tempo_passt_nicht: Option<u32>,
     fokus: Bereich,
     medien_ziehen: Option<MedienZiehen>,
     /// Stand der Toneinstellungen, die der Player schon hat
     ton_version: u64,
+    bild_version: u64,
     /// Trimmen: (Medium, Quellzeit der Schnittkante)
     trim: Option<(u32, f64)>,
     /// Entfernte Medien: GPU-Bilder beim naechsten Zeichnen freigeben
@@ -134,10 +141,14 @@ impl App {
             zl: Zeitleiste::default(),
             kopf: 0.0,
             modus: Modus::Quelle,
+            reiter: Reiter::Bild,
+            tempo_zug: None,
+            tempo_passt_nicht: None,
             fokus: Bereich::Medien,
             medien_ziehen: None,
             trim: None,
             ton_version: 0,
+            bild_version: 0,
             vergessen: Vec::new(),
             player: None,
             belegung: None,
@@ -232,6 +243,24 @@ impl App {
                     self.projekt.einfuegen(&m, None);
                 }
             }
+            // Test: Bildeinstellungen fuer den ersten Clip "hell,kontrast,saett,drehung,l,o,r,u"
+            if let Ok(t) = std::env::var("VIDEOEDITOR_TESTBILD") {
+                let w: Vec<f32> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let (8, Some(c)) = (w.len(), self.projekt.clips.first().copied()) {
+                    let b = BildEinst { helligkeit: w[0], kontrast: w[1], saettigung: w[2], drehung: w[3] as u8 % 4, zuschnitt: [w[4], w[5], w[6], w[7]] };
+                    self.projekt.bild_setzen(c.id, b);
+                    self.zl.auswahl = Some(c.id);
+                }
+            }
+            // Test: Tempo je Clip der Hauptspur, z. B. "2,0.5" (fehlende = 1)
+            if let Ok(t) = std::env::var("VIDEOEDITOR_TESTTEMPO") {
+                let ids: Vec<u32> = self.projekt.clips.iter().map(|c| c.id).collect();
+                for (id, x) in ids.into_iter().zip(t.split(',')) {
+                    if let Ok(v) = x.trim().parse::<f64>() {
+                        self.projekt.tempo_setzen(id, v);
+                    }
+                }
+            }
             // Test: Ton des ersten Clips abtrennen
             if std::env::var("VIDEOEDITOR_TESTABTRENNEN").is_ok() {
                 if let Some(c) = self.projekt.clips.first().copied() {
@@ -271,9 +300,11 @@ impl App {
         self.bib.medien.iter().find(|m| m.id == id)
     }
 
-    fn segment_fuer(m: &MedienInfo, ein: f64, aus: f64, start: f64, ton: TonEinst) -> Segment {
+    fn segment_fuer(m: &MedienInfo, ein: f64, aus: f64, start: f64, ton: TonEinst, bild: BildEinst, tempo: f64) -> Segment {
         Segment {
+            tempo: if m.art == Art::Bild { 1.0 } else { tempo },
             ton,
+            bild,
             pfad: m.pfad.clone(),
             quell_dauer: m.dauer,
             ein,
@@ -321,7 +352,7 @@ impl App {
             self.test_gemeldet = false;
             let neu = match soll {
                 Some(Belegung::Quelle(id)) | Some(Belegung::Trim(id)) => self.medium(id).map(|m| {
-                    let seg = Self::segment_fuer(m, 0.0, m.dauer.max(0.04), 0.0, TonEinst::default());
+                    let seg = Self::segment_fuer(m, 0.0, m.dauer.max(0.04), 0.0, TonEinst::default(), BildEinst::default(), 1.0);
                     let t = if let Some((_, q)) = self.trim { q } else { 0.0 };
                     Player::neu(vec![seg], Vec::new(), t, self.weck.clone())
                 }),
@@ -330,7 +361,7 @@ impl App {
                     let mut start = 0.0;
                     for c in &self.projekt.clips {
                         if let Some(m) = self.medium(c.medien_id) {
-                            segs.push(Self::segment_fuer(m, c.ein, c.aus, start, c.ton));
+                            segs.push(Self::segment_fuer(m, c.ein, c.aus, start, c.ton, c.bild, c.tempo));
                         }
                         start += c.dauer();
                     }
@@ -341,9 +372,10 @@ impl App {
                         .iter()
                         .filter_map(|c| {
                             let m = self.medium(c.medien_id)?;
-                            Some(TonAbschnitt { pfad: m.pfad.clone(), quell_dauer: m.dauer, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton })
+                            Some(TonAbschnitt { pfad: m.pfad.clone(), quell_dauer: m.dauer, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton, tempo: c.tempo })
                         })
                         .collect();
+                    self.bild_version = self.projekt.bild_version;
                     self.ton_version = self.projekt.ton_version;
                     Some(Player::neu(segs, tonclips, self.kopf, self.weck.clone()))
                 }
@@ -367,6 +399,15 @@ impl App {
                 p.ton_setzen(a, b);
             }
         }
+        // Bildeinstellungen geaendert (Regler): live, angezeigtes Bild wird neu umgerechnet
+        if matches!(self.belegung, Some(Belegung::Timeline(_))) && self.bild_version != self.projekt.bild_version {
+            self.bild_version = self.projekt.bild_version;
+            if let Some(p) = &mut self.player {
+                let medien = &self.bib.medien;
+                let b = self.projekt.clips.iter().filter(|c| medien.iter().any(|m| m.id == c.medien_id)).map(|c| c.bild).collect();
+                p.bild_setzen(b);
+            }
+        }
         // Trimmen: Bild an der Schnittkante
         if let (Some((_, q)), Some(p)) = (self.trim, self.player.as_mut()) {
             if (p.position() - q).abs() > 1e-4 {
@@ -376,8 +417,8 @@ impl App {
         self.braucht_bilder = false;
         if let Some(p) = &mut self.player {
             let toleranz = 0.5 / g.bildrate();
-            self.braucht_bilder = p.bild_waehlen(toleranz, |b, drehung| {
-                g.video_hochladen(b, drehung);
+            self.braucht_bilder = p.bild_waehlen(toleranz, |b, drehung, einst| {
+                g.video_hochladen(b, drehung, einst);
             });
             if matches!(self.belegung, Some(Belegung::Timeline(_))) && self.kopf_scrub.is_none() {
                 self.kopf = p.position();
@@ -468,7 +509,7 @@ impl App {
                 .iter()
                 .filter_map(|c| {
                     let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
-                    Some(ExportClip { info, ein: c.ein, aus: c.aus, ton: c.ton })
+                    Some(ExportClip { info, ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo })
                 })
                 .collect(),
             ton_clips: self
@@ -477,7 +518,7 @@ impl App {
                 .iter()
                 .filter_map(|c| {
                     let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
-                    Some(ExportTonClip { info, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton })
+                    Some(ExportTonClip { info, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton, tempo: c.tempo })
                 })
                 .collect(),
             aufloesung: self.projekt.aufloesung(medien),
@@ -924,10 +965,10 @@ impl App {
             self.zl.auswahl.and_then(|id| {
                 if let Some(i) = self.projekt.index(id) {
                     let c = self.projekt.clips[i];
-                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: self.projekt.start(i), ein: c.ein, aus: c.aus, ton: c.ton, tonspur: false })
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: self.projekt.start(i), ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, tonspur: false })
                 } else {
                     let c = self.projekt.ton_clip(id)?;
-                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: c.start, ein: c.ein, aus: c.aus, ton: c.ton, tonspur: true })
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: c.start, ein: c.ein, aus: c.aus, ton: c.ton, bild: BildEinst::default(), tempo: c.tempo, tonspur: true })
                 }
             })
         } else {
@@ -958,15 +999,59 @@ impl App {
         };
 
         if let Some(c) = clip {
-            let fps = self.projekt.fps(&self.bib.medien);
-            abschnitt(if c.tonspur { "Clip auf der Tonspur" } else { "Clip auf der Timeline" }, &mut y);
-            zeile("Start", &timecode(c.start, fps), ui::TEXT, &mut y);
-            zeile("Länge", &timecode(c.aus - c.ein, fps), ui::TEXT, &mut y);
-            if m.art != Art::Bild {
-                zeile("Aus Quelle", &format!("{} – {}", timecode(c.ein, fps), timecode(c.aus, fps)), ui::TEXT, &mut y);
+            // Reiter: Bild (Video/Foto auf der Hauptspur), Ton, Info
+            let mut reiter = Vec::new();
+            if !c.tonspur && m.art != Art::Audio {
+                reiter.push((Reiter::Bild, "Bild"));
             }
             if m.audio.is_some() && m.art != Art::Bild {
-                y = self.ton_regler(ui, R::neu(inhalt.x, y, inhalt.w, inhalt.unten() - y), c, &m);
+                reiter.push((Reiter::Ton, "Ton"));
+            }
+            if m.art != Art::Bild {
+                reiter.push((Reiter::Tempo, "Tempo"));
+            }
+            reiter.push((Reiter::Info, "Info"));
+            let aktiv = if reiter.iter().any(|r| r.0 == self.reiter) { self.reiter } else { reiter[0].0 };
+            let bw = inhalt.w / reiter.len() as f32;
+            for (j, (art, name)) in reiter.iter().enumerate() {
+                let kr = R::neu(inhalt.x + j as f32 * bw, y, bw - 4.0, 28.0);
+                let an = *art == aktiv;
+                g.rund(kr, 6.0, if an { ui::PANEL_2 } else if ui.ueber(kr) { ui::PANEL_2.alpha(0.5) } else { ui::PANEL.alpha(0.0) });
+                if an {
+                    g.rund(R::neu(kr.x + 10.0, kr.unten() - 2.0, kr.w - 20.0, 2.0), 1.0, ui::AKZENT);
+                }
+                g.text(name, kr, Stil::ui(12.5).mitte(), if an { ui::TEXT } else { ui::LEISE });
+                if ui.klick(kr) {
+                    self.reiter = *art;
+                }
+            }
+            y += 32.0;
+            let rest = R::neu(inhalt.x, y, inhalt.w, inhalt.unten() - y);
+            match aktiv {
+                Reiter::Bild => {
+                    self.bild_regler(ui, rest, c);
+                    return;
+                }
+                Reiter::Ton => {
+                    self.ton_regler(ui, rest, c, &m);
+                    return;
+                }
+                Reiter::Tempo => {
+                    self.tempo_regler(ui, rest, c);
+                    return;
+                }
+                Reiter::Info => {
+                    let fps = self.projekt.fps(&self.bib.medien);
+                    abschnitt(if c.tonspur { "Clip auf der Tonspur" } else { "Clip auf der Timeline" }, &mut y);
+                    zeile("Start", &timecode(c.start, fps), ui::TEXT, &mut y);
+                    zeile("Länge", &timecode((c.aus - c.ein) / c.tempo, fps), ui::TEXT, &mut y);
+                    if (c.tempo - 1.0).abs() > 1e-6 {
+                        zeile("Tempo", &crate::zeitleiste::tempo_text(c.tempo), ui::TEXT, &mut y);
+                    }
+                    if m.art != Art::Bild {
+                        zeile("Aus Quelle", &format!("{} – {}", timecode(c.ein, fps), timecode(c.aus, fps)), ui::TEXT, &mut y);
+                    }
+                }
             }
         }
 
@@ -1218,17 +1303,176 @@ struct GewaehlterClip {
     ein: f64,
     aus: f64,
     ton: TonEinst,
+    bild: BildEinst,
+    tempo: f64,
     tonspur: bool,
 }
 
+/// Reiter im Eigenschaften-Panel (gewaehlter Timeline-Clip)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reiter {
+    Bild,
+    Ton,
+    Tempo,
+    Info,
+}
+
 impl App {
+    /// Helligkeit, Kontrast, Saettigung, Drehen, Zuschnitt. Doppelklick auf einen
+    /// Regler setzt ihn zurueck.
+    fn bild_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip) {
+        let g = ui.g;
+        let mut y = r.y + 6.0;
+        let b = c.bild;
+        let kopf = |titel: &str, y: &mut f32| {
+            g.text(titel, R::neu(r.x, *y, r.w, 18.0), Stil::ui(11.0), ui::LEISE);
+            *y += 22.0;
+        };
+        let prozent = |v: f32| format!("{:.0} %", v * 100.0);
+        // (Ueberschrift davor, Name, Wert, Min, Max, Grundwert, Anzeige)
+        let zeilen: [(Option<&str>, &str, f32, f32, f32, f32, String); 7] = [
+            (Some("FARBE"), "Helligkeit", b.helligkeit, -1.0, 1.0, 0.0, format!("{:+.0}", b.helligkeit * 100.0).replace("+0", "0")),
+            (None, "Kontrast", b.kontrast, 0.0, 2.0, 1.0, prozent(b.kontrast)),
+            (None, "Sättigung", b.saettigung, 0.0, 2.0, 1.0, prozent(b.saettigung)),
+            (Some("ZUSCHNITT"), "Links", b.zuschnitt[0], 0.0, ZUSCHNITT_MAX, 0.0, prozent(b.zuschnitt[0])),
+            (None, "Oben", b.zuschnitt[1], 0.0, ZUSCHNITT_MAX, 0.0, prozent(b.zuschnitt[1])),
+            (None, "Rechts", b.zuschnitt[2], 0.0, ZUSCHNITT_MAX, 0.0, prozent(b.zuschnitt[2])),
+            (None, "Unten", b.zuschnitt[3], 0.0, ZUSCHNITT_MAX, 0.0, prozent(b.zuschnitt[3])),
+        ];
+        for (i, (titel, name, wert, min, max, grund, text)) in zeilen.into_iter().enumerate() {
+            if let Some(t) = titel {
+                y += 6.0;
+                kopf(t, &mut y);
+            }
+            let zeile = R::neu(r.x, y, r.w, 24.0);
+            let (kr, rest) = zeile.links_ab(84.0);
+            let (regler, wr) = rest.rechts_ab(46.0);
+            g.text(name, kr, Stil::ui(12.0), ui::LEISE);
+            g.text(&text, wr, Stil::ui(11.5).rechts(), ui::TEXT);
+            let neu = if ui.doppel_in(regler) {
+                self.projekt.merken();
+                Some((grund, ReglerPhase::Ende))
+            } else {
+                ui.regler(regler, wert, min, max).map(|(v, phase)| {
+                    // auf Prozent runden, am Grundwert einrasten
+                    let v = if (v - grund).abs() < 0.04 * (max - min) / 2.0 { grund } else { (v * 100.0).round() / 100.0 };
+                    (v, phase)
+                })
+            };
+            if let Some((v, phase)) = neu {
+                if phase == ReglerPhase::Start {
+                    self.projekt.merken();
+                }
+                let mut nb = b;
+                match i {
+                    0 => nb.helligkeit = v,
+                    1 => nb.kontrast = v,
+                    2 => nb.saettigung = v,
+                    k => nb.zuschnitt[k - 3] = v,
+                }
+                self.projekt.bild_setzen(c.id, nb);
+                if phase == ReglerPhase::Ende {
+                    self.projekt.merken_ohne_wirkung_verwerfen();
+                }
+            }
+            y += 28.0;
+        }
+        // Drehen / Zuruecksetzen
+        y += 8.0;
+        kopf("DREHEN", &mut y);
+        let (k1, rest) = R::neu(r.x, y, r.w, 30.0).links_ab((r.w - 8.0) / 2.0);
+        let (_, k2) = rest.links_ab(8.0);
+        let drehen = |d: u8| BildEinst { drehung: (b.drehung + d) % 4, ..b };
+        if ui.knopf(k1, None, "↺ 90° links", KnopfArt::Normal, true) {
+            self.projekt.merken();
+            self.projekt.bild_setzen(c.id, drehen(3));
+        }
+        if ui.knopf(k2, None, "↻ 90° rechts", KnopfArt::Normal, true) {
+            self.projekt.merken();
+            self.projekt.bild_setzen(c.id, drehen(1));
+        }
+        y += 40.0;
+        if ui.knopf(R::neu(r.x, y, r.w, 30.0), None, "Alles zurücksetzen", KnopfArt::Normal, b != BildEinst::default()) {
+            self.projekt.merken();
+            self.projekt.bild_setzen(c.id, BildEinst::default());
+        }
+    }
+
+    /// Tempo 0,25x .. 4x: Regler (logarithmisch, rastet bei 1x ein), feste Stufen.
+    /// Gezogen wird nur angezeigt, gesetzt erst beim Loslassen.
+    fn tempo_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip) {
+        use crate::projekt::{TEMPO_MAX, TEMPO_MIN};
+        use crate::zeitleiste::tempo_text;
+        let g = ui.g;
+        let mut y = r.y + 10.0;
+        g.text("TEMPO", R::neu(r.x, y, r.w, 18.0), Stil::ui(11.0), ui::LEISE);
+        y += 24.0;
+        let gezeigt = match self.tempo_zug {
+            Some((id, t)) if id == c.id => t,
+            _ => c.tempo,
+        };
+        let zeile = R::neu(r.x, y, r.w, 24.0);
+        let (kr, rest) = zeile.links_ab(84.0);
+        let (regler, wr) = rest.rechts_ab(46.0);
+        g.text("Tempo", kr, Stil::ui(12.0), ui::LEISE);
+        g.text(&tempo_text(gezeigt), wr, Stil::ui(11.5).rechts(), ui::TEXT);
+        let mut setzen = None;
+        if ui.doppel_in(regler) {
+            self.tempo_zug = None;
+            setzen = Some(1.0);
+        } else if let Some((v, phase)) = ui.regler(regler, gezeigt.log2() as f32, TEMPO_MIN.log2() as f32, TEMPO_MAX.log2() as f32) {
+            // logarithmisch: Mitte = 1x; rastet bei 1x ein, sonst auf 0,05 gerundet
+            let t = 2f64.powf(v as f64);
+            let t = if v.abs() < 0.08 { 1.0 } else { ((t * 20.0).round() / 20.0).clamp(TEMPO_MIN, TEMPO_MAX) };
+            if phase == ReglerPhase::Ende {
+                self.tempo_zug = None;
+                setzen = Some(t);
+            } else {
+                self.tempo_zug = Some((c.id, t));
+            }
+        }
+        y += 34.0;
+        // Feste Stufen
+        const STUFEN: [f64; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
+        let bw = (r.w - 2.0 * 6.0) / 3.0;
+        for (j, &s) in STUFEN.iter().enumerate() {
+            let kr = R::neu(r.x + (j % 3) as f32 * (bw + 6.0), y + (j / 3) as f32 * 36.0, bw, 30.0);
+            let art = if (c.tempo - s).abs() < 1e-6 { KnopfArt::Primaer } else { KnopfArt::Normal };
+            if ui.knopf(kr, None, &tempo_text(s), art, true) {
+                setzen = Some(s);
+            }
+        }
+        y += 2.0 * 36.0 + 8.0;
+        if let Some(t) = setzen {
+            // merken() passiert in tempo_setzen (nur bei echter Aenderung)
+            let ok = self.projekt.tempo_setzen(c.id, t) || (c.tempo - t).abs() < 1e-6;
+            self.tempo_passt_nicht = (!ok).then_some(c.id);
+        }
+        // Wirkung
+        let fps = self.projekt.fps(&self.bib.medien);
+        let quelle = c.aus - c.ein;
+        let text = format!("Länge {} → {}", timecode(quelle, fps), timecode(quelle / gezeigt, fps));
+        g.text(&text, R::neu(r.x, y, r.w, 18.0), Stil::ui(12.0), ui::TEXT);
+        y += 22.0;
+        g.text("Die Tonhöhe bleibt gleich.", R::neu(r.x, y, r.w, 18.0), Stil::ui(11.5), ui::LEISE);
+        y += 22.0;
+        if self.tempo_passt_nicht == Some(c.id) {
+            g.text(
+                "Langsamer geht nicht: der Clip würde den nächsten auf der Tonspur überlappen.",
+                R::neu(r.x, y, r.w, 36.0),
+                Stil::ui(11.5).umbrechen(),
+                ui::WARN,
+            );
+        }
+    }
+
     /// Lautstaerke, Blenden, Stumm, Ton abtrennen. Liefert das neue y.
     fn ton_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip, m: &MedienInfo) -> f32 {
         let g = ui.g;
         let mut y = r.y + 10.0;
         g.text("TON IM CLIP", R::neu(r.x, y, r.w, 18.0), Stil::ui(11.0), ui::LEISE);
         y += 24.0;
-        let dauer = c.aus - c.ein;
+        let dauer = (c.aus - c.ein) / c.tempo;
         let max_blende = (dauer / 2.0).min(5.0) as f32;
         let zeilen: [(&str, f32, f32, f32, String); 3] = [
             ("Lautstärke", c.ton.lautstaerke, 0.0, 2.0, format!("{:.0} %", c.ton.lautstaerke * 100.0)),

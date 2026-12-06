@@ -105,6 +105,9 @@ pub struct BildRing {
 pub struct TonRing {
     /// Zeit des ersten Samples in `v`
     pub pts: f64,
+    /// Quellsekunden je Ausgabesekunde (Tempo des Clips): ein Frame im Ring deckt
+    /// `tempo / 48000` s der Quelle ab
+    pub tempo: f64,
     pub v: VecDeque<f32>,
     pub ende: bool,
 }
@@ -123,6 +126,8 @@ pub struct DekGeteilt {
     pfad: PathBuf,
     /// Nur Ton lesen (Ton-Clips): Bildstrom wird gar nicht gelesen
     nur_ton: bool,
+    /// Tempo (Stufe 4b): Ton wird mit atempo gestreckt/gestaucht
+    tempo: f64,
     quelle: OnceLock<Quelle>,
     info: OnceLock<QuellInfo>,
     /// Datei liess sich nicht oeffnen
@@ -189,11 +194,12 @@ pub struct Dekodierer {
 
 impl Dekodierer {
     /// Oeffnet die Datei im Hintergrund und sucht bildgenau auf `ziel`.
-    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, nur_ton: bool, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
+    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, nur_ton: bool, tempo: f64, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
         let ziel = ziel.clamp(0.0, (dauer - 0.001).max(0.0));
         let g = Arc::new(DekGeteilt {
             pfad,
             nur_ton,
+            tempo,
             quelle: OnceLock::new(),
             info: OnceLock::new(),
             fehler: OnceLock::new(),
@@ -208,7 +214,7 @@ impl Dekodierer {
             aq: PaketSchlange::neu(),
             bilder: Mutex::new(BildRing::default()),
             bilder_cv: Condvar::new(),
-            ton: Mutex::new(TonRing { pts: ziel, ..Default::default() }),
+            ton: Mutex::new(TonRing { pts: ziel, tempo, ..Default::default() }),
             ton_cv: Condvar::new(),
             weck,
             z,
@@ -476,12 +482,16 @@ fn ton_dekoder(g: Arc<DekGeteilt>) {
         return;
     }
     let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };
+    let mut strecker: Option<Strecker> = None;
     while let Some(e) = holen(&g, &g.aq) {
         let (paket, serie) = match e {
             Eintrag::Paket(p, s) => (Some(p), s),
             Eintrag::Ende(s) => (None, s),
         };
-        if !lauf.pruefen(&g, serie, || g.q().audio_zuruecksetzen()) {
+        if !lauf.pruefen(&g, serie, || {
+            g.q().audio_zuruecksetzen();
+            strecker = None;
+        }) {
             continue;
         }
         loop {
@@ -489,12 +499,21 @@ fn ton_dekoder(g: Arc<DekGeteilt>) {
             loop {
                 match g.q().audio_empfangen() {
                     Empfangen::Da(t) => {
-                        if !ton_ablegen(&g, lauf.serie, lauf.suche.ziel, t) {
+                        let ok = if (g.tempo - 1.0).abs() < 1e-6 {
+                            ton_ablegen(&g, lauf.serie, lauf.suche.ziel, t)
+                        } else {
+                            strecken(&g, &lauf, &mut strecker, Some(t))
+                        };
+                        if !ok {
                             break;
                         }
                     }
                     Empfangen::Mehr => break,
                     Empfangen::Ende => {
+                        // Rest aus dem Strecker holen
+                        if strecker.is_some() && !strecken(&g, &lauf, &mut strecker, None) {
+                            break;
+                        }
                         let mut r = sperren(&g.ton);
                         if g.serie() == lauf.serie {
                             r.ende = true;
@@ -520,8 +539,51 @@ fn ton_dekoder(g: Arc<DekGeteilt>) {
     }
 }
 
-/// Ton in den Ring; Samples vor dem Suchziel fallen weg.
-fn ton_ablegen(g: &DekGeteilt, serie: u64, ziel: f64, t: ff::Ton) -> bool {
+/// Tempo != 1: dekodierten Ton (Quellzeit) durch atempo schicken. Die Zeit der
+/// Ausgabe wird gezaehlt: Ausgabe-Frame k entspricht Quellzeit `basis + k * tempo / 48000`.
+struct Strecker {
+    f: ff::Tempo,
+    basis: f64,
+    raus: u64,
+}
+
+/// `t` = None: Ende, Rest ausgeben. false = veraltet/Stopp.
+fn strecken(g: &DekGeteilt, lauf: &Dekoderlauf, s: &mut Option<Strecker>, t: Option<ff::Ton>) -> bool {
+    let ziel = lauf.suche.ziel;
+    match t {
+        Some(t) => {
+            let (daten, pts) = vor_ziel_weg(&t, ziel);
+            if daten.is_empty() {
+                return true;
+            }
+            if s.is_none() {
+                let Some(f) = ff::Tempo::neu(g.tempo) else { return true };
+                let basis = if pts > ff::KEINE_ZEIT { pts } else { ziel };
+                *s = Some(Strecker { f, basis, raus: 0 });
+            }
+            if let Some(x) = s.as_mut() {
+                x.f.rein(daten);
+            }
+        }
+        None => {
+            if let Some(x) = s.as_mut() {
+                x.f.ende();
+            }
+        }
+    }
+    let Some(x) = s.as_mut() else { return true };
+    while let Some(d) = x.f.raus() {
+        let pts = x.basis + x.raus as f64 * g.tempo / 48_000.0;
+        x.raus += (d.len() / 2) as u64;
+        if !ton_ablegen(g, lauf.serie, f64::NEG_INFINITY, ff::Ton { pts, daten: d }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Samples vor dem Suchziel abschneiden
+fn vor_ziel_weg(t: &ff::Ton, ziel: f64) -> (&[f32], f64) {
     let mut daten = &t.daten[..];
     let mut pts = t.pts;
     if pts > ff::KEINE_ZEIT && pts < ziel {
@@ -529,6 +591,12 @@ fn ton_ablegen(g: &DekGeteilt, serie: u64, ziel: f64, t: ff::Ton) -> bool {
         daten = &daten[weg..];
         pts = ziel;
     }
+    (daten, pts)
+}
+
+/// Ton in den Ring; Samples vor dem Suchziel fallen weg.
+fn ton_ablegen(g: &DekGeteilt, serie: u64, ziel: f64, t: ff::Ton) -> bool {
+    let (daten, pts) = vor_ziel_weg(&t, ziel);
     if daten.is_empty() {
         return true;
     }

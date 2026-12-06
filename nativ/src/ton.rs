@@ -276,13 +276,13 @@ fn bereit(d: &Dekodierer, erwartet: f64, n: usize) -> bool {
         let abw = r.pts - erwartet;
         if abw < -SPIEL {
             // Ring liegt vor der Stelle: ueberspringen
-            let weg = (((-abw) * RATE as f64).round() as usize).min(r.v.len() / 2);
+            let weg = (((-abw) * RATE as f64 / r.tempo).round() as usize).min(r.v.len() / 2);
             r.v.drain(..weg * 2);
-            r.pts += weg as f64 / RATE as f64;
+            r.pts += weg as f64 * r.tempo / RATE as f64;
             d.g.ton_cv.notify_all();
             continue;
         }
-        let luecke = if abw > SPIEL { (abw * RATE as f64).round() as usize } else { 0 };
+        let luecke = if abw > SPIEL { (abw * RATE as f64 / r.tempo).round() as usize } else { 0 };
         return luecke >= n || r.v.len() / 2 >= n - luecke || r.ende;
     }
 }
@@ -291,11 +291,11 @@ fn bereit(d: &Dekodierer, erwartet: f64, n: usize) -> bool {
 fn nehmen(d: &Arc<Dekodierer>, erwartet: f64, n: usize) -> Beitrag {
     let mut r = sperren(&d.g.ton);
     let abw = r.pts - erwartet;
-    let luecke = if abw > SPIEL { ((abw * RATE as f64).round() as usize).min(n) } else { 0 };
+    let luecke = if abw > SPIEL { ((abw * RATE as f64 / r.tempo).round() as usize).min(n) } else { 0 };
     let k = (n - luecke).min(r.v.len() / 2);
     let pts = r.pts;
     let roh: Vec<f32> = r.v.drain(..k * 2).collect();
-    r.pts += k as f64 / RATE as f64;
+    r.pts += k as f64 * r.tempo / RATE as f64;
     drop(r);
     d.g.ton_cv.notify_all();
     Beitrag { d: d.clone(), luecke, roh, pts }
@@ -333,7 +333,7 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
             if d.g.fehler.get().is_none() {
                 let Some(i) = d.g.info() else { break }; // Datei wird noch geoeffnet
                 if i.hat_audio {
-                    quellen.push(Quelle { erwartet: seg.quelle(t), im_clip: t - seg.start, dauer: seg.aus - seg.ein, einst: e, d });
+                    quellen.push(Quelle { erwartet: seg.quelle(t), im_clip: t - seg.start, dauer: seg.ende() - seg.start, einst: e, d });
                 }
             }
         }
@@ -351,7 +351,7 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
             }
             let Some(i) = d.g.info() else { break 'stuecke };
             if i.hat_audio {
-                quellen.push(Quelle { erwartet: c.quelle(t), im_clip: t - c.start, dauer: c.aus - c.ein, einst: e, d });
+                quellen.push(Quelle { erwartet: c.quelle(t), im_clip: t - c.start, dauer: c.ende() - c.start, einst: e, d });
             }
         }
 
@@ -407,14 +407,14 @@ fn zuruecklegen(s: &Steuer, w: &mut Schreiber, pos: u64, serie: u64) {
             let zurueck = &b.roh[von * 2..];
             let mut r = sperren(&b.d.g.ton);
             // nur, wenn der Ring genau hinter diesem Stueck steht
-            let roh_ende = b.pts + (b.roh.len() / 2) as f64 / RATE as f64;
+            let roh_ende = b.pts + (b.roh.len() / 2) as f64 * r.tempo / RATE as f64;
             if (r.pts - roh_ende).abs() > 0.002 && !r.v.is_empty() {
                 continue;
             }
             for &x in zurueck.iter().rev() {
                 r.v.push_front(x);
             }
-            r.pts = b.pts + von as f64 / RATE as f64;
+            r.pts = b.pts + von as f64 * r.tempo / RATE as f64;
         }
     }
     w.verlauf.clear();
