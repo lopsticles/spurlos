@@ -152,6 +152,8 @@ impl App {
         }
         self.text_platzhalter = false;
         self.text_eingabe = id;
+        // Schreibmarke ans Ende des Textes
+        self.text_marke = id.and_then(|i| self.projekt.text_clip(i)).map_or(0, |c| c.text.chars().count());
     }
 
     /// Jedes Bild: Eingabe beenden, wenn der Text nicht mehr gewaehlt ist
@@ -198,22 +200,15 @@ impl App {
         let bearbeitet = self.text_eingabe == Some(id);
         if bearbeitet {
             let mut t = c.text.clone();
-            if self.text_platzhalter && (!ui.e.zeichen.is_empty() || ui.e.taste == Some(Taste::Zurueck)) {
+            if self.text_platzhalter && (!ui.e.zeichen.is_empty() || matches!(ui.e.taste, Some(Taste::Zurueck | Taste::Entf))) {
                 t.clear();
+                self.text_marke = 0;
                 self.text_platzhalter = false;
             }
-            for z in &ui.e.zeichen {
-                if t.chars().count() < TEXT_MAX {
-                    t.push(*z);
-                }
-            }
-            match ui.e.taste {
-                Some(Taste::Zurueck) => {
-                    t.pop();
-                }
-                Some(Taste::Enter) if t.chars().count() < TEXT_MAX && t.lines().count() < 8 => t.push('\n'),
-                Some(Taste::Esc) => self.text_bearbeiten(None),
-                _ => {}
+            if ui.e.taste == Some(Taste::Esc) {
+                self.text_bearbeiten(None);
+            } else {
+                eingabe_anwenden(&mut t, &mut self.text_marke, &ui.e.zeichen, ui.e.taste);
             }
             if t != c.text {
                 self.projekt.text_setzen(id, &t, s);
@@ -223,7 +218,17 @@ impl App {
         let text = self.projekt.text_clip(id).map_or(String::new(), |c| c.text.clone());
         g.rund(feld, 6.0, ui::HINTERGRUND);
         g.rund_rahmen(feld, 6.0, if bearbeitet { ui::AKZENT } else if ui.ueber(feld) { ui::LEISE } else { ui::RAND }, 1.0);
-        let anzeige = if bearbeitet { format!("{text}▏") } else if text.is_empty() { "Hier klicken und tippen …".into() } else { text.clone() };
+        let anzeige = if bearbeitet {
+            let m = self.text_marke.min(text.chars().count());
+            let mut a: String = text.chars().take(m).collect();
+            a.push('▏');
+            a.extend(text.chars().skip(m));
+            a
+        } else if text.is_empty() {
+            "Hier klicken und tippen …".into()
+        } else {
+            text.clone()
+        };
         g.clip(feld.innen(2.0));
         g.text(&anzeige, feld.innen_xy(10.0, 6.0), Stil::ui(13.0).umbrechen(), if text.is_empty() && !bearbeitet { ui::LEISE } else { ui::TEXT });
         g.clip_ende();
@@ -362,5 +367,90 @@ impl App {
         if y + 34.0 < r.unten() {
             g.text("Im Bild: ziehen = verschieben, Ecke = Größe, Doppelklick = Text ändern.", R::neu(r.x, y, r.w, 34.0), Stil::ui(11.0).umbrechen(), ui::LEISE);
         }
+    }
+}
+
+/// Getippte Zeichen und Tasten auf den Text anwenden. `marke` = Schreibmarke in
+/// Zeichen (nicht Bytes), wird mitgefuehrt und auf den Text begrenzt.
+fn eingabe_anwenden(t: &mut String, marke: &mut usize, zeichen: &[char], taste: Option<Taste>) {
+    let mut z: Vec<char> = t.chars().collect();
+    let mut m = (*marke).min(z.len());
+    for &c in zeichen {
+        if z.len() < TEXT_MAX {
+            z.insert(m, c);
+            m += 1;
+        }
+    }
+    // Anfang der Zeile, in der Position p liegt
+    let zeilenanfang = |z: &[char], p: usize| z[..p].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let zeilenende = |z: &[char], p: usize| z[p..].iter().position(|&c| c == '\n').map_or(z.len(), |i| p + i);
+    match taste {
+        Some(Taste::Zurueck) if m > 0 => {
+            z.remove(m - 1);
+            m -= 1;
+        }
+        Some(Taste::Entf) if m < z.len() => {
+            z.remove(m);
+        }
+        Some(Taste::Enter) if z.len() < TEXT_MAX && z.iter().filter(|&&c| c == '\n').count() < 7 => {
+            z.insert(m, '\n');
+            m += 1;
+        }
+        Some(Taste::Links) => m = m.saturating_sub(1),
+        Some(Taste::Rechts) => m = (m + 1).min(z.len()),
+        Some(Taste::Pos1) => m = zeilenanfang(&z, m),
+        Some(Taste::Ende) => m = zeilenende(&z, m),
+        Some(Taste::Hoch) => {
+            let a = zeilenanfang(&z, m);
+            if a > 0 {
+                let va = zeilenanfang(&z, a - 1);
+                m = (va + (m - a)).min(a - 1);
+            }
+        }
+        Some(Taste::Runter) => {
+            let e = zeilenende(&z, m);
+            if e < z.len() {
+                let spalte = m - zeilenanfang(&z, m);
+                m = (e + 1 + spalte).min(zeilenende(&z, e + 1));
+            }
+        }
+        _ => {}
+    }
+    *t = z.into_iter().collect();
+    *marke = m;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tippen(t: &str, m: usize, zeichen: &str, taste: Option<Taste>) -> (String, usize) {
+        let (mut t, mut m) = (t.to_string(), m);
+        eingabe_anwenden(&mut t, &mut m, &zeichen.chars().collect::<Vec<_>>(), taste);
+        (t, m)
+    }
+
+    #[test]
+    fn schreibmarke() {
+        assert_eq!(tippen("Hallo", 5, "!", None), ("Hallo!".into(), 6));
+        assert_eq!(tippen("Hallo", 0, "Ä", None), ("ÄHallo".into(), 1), "Umlaut: Zeichen statt Bytes");
+        assert_eq!(tippen("Hallo", 2, "", Some(Taste::Zurueck)), ("Hllo".into(), 1));
+        assert_eq!(tippen("Hallo", 0, "", Some(Taste::Zurueck)), ("Hallo".into(), 0));
+        assert_eq!(tippen("Hallo", 2, "", Some(Taste::Entf)), ("Halo".into(), 2));
+        assert_eq!(tippen("Hallo", 5, "", Some(Taste::Entf)), ("Hallo".into(), 5));
+        assert_eq!(tippen("Hallo", 2, "", Some(Taste::Enter)), ("Ha\nllo".into(), 3));
+        assert_eq!(tippen("Hallo", 0, "", Some(Taste::Links)), ("Hallo".into(), 0));
+        assert_eq!(tippen("Hallo", 5, "", Some(Taste::Rechts)), ("Hallo".into(), 5));
+        assert_eq!(tippen("Hallo", 99, "x", None), ("Hallox".into(), 6), "Marke hinter dem Ende");
+        // Zeilen: "ab\ncdef\ng"
+        let t = "ab\ncdef\ng";
+        assert_eq!(tippen(t, 5, "", Some(Taste::Pos1)).1, 3);
+        assert_eq!(tippen(t, 5, "", Some(Taste::Ende)).1, 7);
+        assert_eq!(tippen(t, 6, "", Some(Taste::Hoch)).1, 2, "Spalte 3 -> Ende der kurzen Zeile");
+        assert_eq!(tippen(t, 4, "", Some(Taste::Hoch)).1, 1);
+        assert_eq!(tippen(t, 1, "", Some(Taste::Hoch)).1, 1, "erste Zeile bleibt");
+        assert_eq!(tippen(t, 1, "", Some(Taste::Runter)).1, 4);
+        assert_eq!(tippen(t, 6, "", Some(Taste::Runter)).1, 9, "Spalte 3 -> Ende der kurzen Zeile");
+        assert_eq!(tippen(t, 9, "", Some(Taste::Runter)).1, 9, "letzte Zeile bleibt");
     }
 }

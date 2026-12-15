@@ -239,7 +239,7 @@ impl Auftrag {
 // ---------------------------------------------------------------- Pruefen + Befehl bauen
 
 pub fn pruefen(a: &Auftrag) -> Result<(), String> {
-    if a.clips.is_empty() {
+    if a.gesamt() < 0.01 {
         return Err("Die Timeline ist leer.".into());
     }
     if a.breite < 16 || a.hoehe < 16 || a.breite > 7680 || a.hoehe > 4320 || a.breite % 2 != 0 || a.hoehe % 2 != 0 {
@@ -328,6 +328,11 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
 
         // --- Bild: auf Projektgroesse einpassen, feste Bildrate (Android-VFR!)
         let mut v = format!("[{i}:v:0]setpts={},", pts_tempo(tempo));
+        // Transparentes wird auf der Hauptspur schwarz (wie die Vorschau). Ohne
+        // Vormultiplizieren kaeme die Farbe unter dem Alpha zum Vorschein (oft weiss).
+        if bild && clip.info.video.as_ref().is_some_and(|vi| vi.hat_alpha()) {
+            v.push_str("format=gbrap,premultiply=inplace=1,");
+        }
         v.push_str(&farbe_vorne(&clip.info, a.hdr_behalten));
         v.push_str(&bild_filter(&clip.bild, a.hdr_behalten, false));
         v.push_str(&format!(
@@ -406,7 +411,11 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
             }
         });
     }
-    if gesamt > haupt + 1e-3 {
+    if a.clips.is_empty() {
+        // Hauptspur leer: Bild-in-Bild, Texte und Ton liegen auf Schwarz und Stille
+        graph.push(format!("color=c=black:s={w}x{h}:r={fps}:d={d},setsar=1,format={pix}[v]", d = zeit(gesamt)));
+        graph.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={d},aformat=sample_fmts=fltp:channel_layouts=stereo[a]", d = zeit(gesamt)));
+    } else if gesamt > haupt + 1e-3 {
         graph.push(format!("[vh]tpad=stop_mode=add:stop_duration={}:color=black[v]", zeit(gesamt - haupt)));
         graph.push(format!("[ah]apad=whole_dur={}[a]", zeit(gesamt)));
     }
@@ -534,6 +543,14 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
             if aus > 0.0 {
                 f.push_str(&format!(",fade=t=out:st={}:d={}:alpha=1", zeit(t.start + dauer - aus), zeit(aus)));
             }
+            if a.hdr_behalten {
+                // Textfarben sind SDR (sRGB): Weiss auf 203 cd/m2 (HDR-Referenzweiss),
+                // sonst laege es auf dem Hoechstwert (PQ: 10 000 cd/m2)
+                f.push_str(&format!(
+                    ",format=gbrapf32le,zscale=tin=iec61966-2-1:pin=bt709:min=gbr:rin=full:t={}:p=bt2020:m=bt2020nc:r=tv:npl=203,format=yuva420p10le",
+                    hdr_trc(a)
+                ));
+            }
             graph.push(format!("{f}[tx{i}]"));
             graph.push(format!("{bild_ausgang}[tx{i}]overlay=x={}:y={}:eof_action=pass:format={ueber_format}[vt{i}]", t.x, t.y));
             bild_ausgang = format!("[vt{i}]");
@@ -610,13 +627,7 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     }
 
     if a.hdr_behalten {
-        let trc = a
-            .clips
-            .iter()
-            .find_map(|c| c.info.video.as_ref()?.hdr)
-            .map(|h| if h == "HLG" { "arib-std-b67" } else { "smpte2084" })
-            .unwrap_or("smpte2084");
-        for x in ["-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc"] {
+        for x in ["-color_primaries", "bt2020", "-color_trc", hdr_trc(a), "-colorspace", "bt2020nc"] {
             s(x);
         }
     } else {
@@ -629,6 +640,17 @@ pub fn argumente(a: &Auftrag, dek: Dekodierung, kod: Kodierer) -> Vec<OsString> 
     }
     args.push(a.ziel.as_os_str().to_owned());
     args
+}
+
+/// Uebertragungskurve beim Behalten von HDR: wie der erste HDR-Clip (Hauptspur,
+/// sonst Bild-in-Bild), HLG oder PQ
+fn hdr_trc(a: &Auftrag) -> &'static str {
+    a.clips
+        .iter()
+        .map(|c| &c.info)
+        .chain(a.ueber_clips.iter().map(|c| &c.info))
+        .find_map(|i| i.video.as_ref()?.hdr)
+        .map_or("smpte2084", |h| if h == "HLG" { "arib-std-b67" } else { "smpte2084" })
 }
 
 /// Farbangaben vor allem anderen: Matrix raten (Datei ohne Angabe), HDR -> SDR
@@ -1211,6 +1233,18 @@ mod tests {
         assert!(g.contains("[v][tx0]overlay=x=-3:y=900:eof_action=pass:format=yuv420[vt0]"), "{g}");
         assert!(g.contains("[vt0][tx1]overlay") && g.contains("[vt1]format=nv12[vo]"), "{g}");
         assert!(g.contains("[vh]tpad=stop_mode=add:stop_duration=2.000000"), "{g}");
+        assert!(!g.contains("zscale=tin=iec61966-2-1"), "SDR: Texte unveraendert");
+        // HDR behalten (HLG): Textfarben werden auf 203 cd/m2 Referenzweiss umgerechnet
+        let mut h = a.clone();
+        for c in &mut h.clips {
+            c.info.video.as_mut().unwrap().hdr = Some("HLG");
+        }
+        h.codec = Codec::Hevc;
+        h.hdr_behalten = true;
+        let args = texte(&h, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("alpha=1,format=gbrapf32le,zscale=tin=iec61966-2-1:pin=bt709:min=gbr:rin=full:t=arib-std-b67:p=bt2020:m=bt2020nc:r=tv:npl=203,format=yuva420p10le[tx0]"), "{g}");
+        assert!(args.windows(2).any(|w| w == ["-color_trc", "arib-std-b67"]), "{args:?}");
     }
 
     #[test]
@@ -1260,5 +1294,39 @@ mod tests {
         assert!(pruefen(&c).is_ok());
         c.ueber_clips.push(ueber(info(Art::Video, false, None), 0.0, 0, Lage::default()));
         assert!(pruefen(&c).is_err());
+    }
+
+    #[test]
+    fn nur_bild_in_bild_auf_schwarz() {
+        let mut a = auftrag(Vec::new());
+        assert!(pruefen(&a).is_err(), "ganz leer");
+        a.ueber_clips.push(ExportUeberClip {
+            info: info(Art::Video, true, None),
+            ein: 0.0,
+            aus: 3.0,
+            start: 1.0,
+            spur: 0,
+            ton: TonEinst::default(),
+            bild: BildEinst::default(),
+            tempo: 1.0,
+            lage: Lage::default(),
+        });
+        assert!(pruefen(&a).is_ok());
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("color=c=black:s=1920x1080:r=30:d=4.000000,setsar=1,format=nv12[v]"), "{g}");
+        assert!(g.contains("anullsrc=r=48000:cl=stereo,atrim=duration=4.000000,aformat=sample_fmts=fltp:channel_layouts=stereo[a]"), "{g}");
+        assert!(g.contains("[0:v:0]") && !g.contains("[vh]"), "BiB ist Eingabe 0: {g}");
+    }
+
+    #[test]
+    fn transparentes_foto_auf_hauptspur_wird_schwarz() {
+        let mut logo = info(Art::Bild, false, None);
+        logo.video.as_mut().unwrap().pix_fmt = "rgba".into();
+        let a = auftrag(vec![logo, info(Art::Bild, false, None)]);
+        let args = texte(&a, Dekodierung::Schnell, Kodierer::Qsv);
+        let g = &args[args.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("[0:v:0]setpts=PTS-STARTPTS,format=gbrap,premultiply=inplace=1,"), "{g}");
+        assert!(!g.contains("[1:v:0]setpts=PTS-STARTPTS,format=gbrap"), "ohne Alpha unveraendert: {g}");
     }
 }

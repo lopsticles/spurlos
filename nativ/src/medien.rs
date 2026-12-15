@@ -65,6 +65,15 @@ pub struct VideoInfo {
     pub bitrate: Option<u64>,
 }
 
+impl VideoInfo {
+    /// Quelle mit Transparenz (PNG/WebP mit Alpha, Paletten-PNG)
+    pub fn hat_alpha(&self) -> bool {
+        let p = self.pix_fmt.as_str();
+        p == "pal8"
+            || ["rgba", "bgra", "argb", "abgr", "ya", "yuva", "gbrap"].iter().any(|a| p.starts_with(a))
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioInfo {
     pub codec: String,

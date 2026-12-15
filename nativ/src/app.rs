@@ -102,6 +102,8 @@ pub struct App {
     text_eingabe: Option<u32>,
     /// Der Text ist noch der Platzhalter: das erste Zeichen ersetzt ihn
     text_platzhalter: bool,
+    /// Schreibmarke im eingetippten Text (Zeichen, nicht Bytes)
+    text_marke: usize,
     /// Stand der Toneinstellungen, die der Player schon hat
     ton_version: u64,
     bild_version: u64,
@@ -166,6 +168,7 @@ impl App {
             text_zug: None,
             text_eingabe: None,
             text_platzhalter: false,
+            text_marke: 0,
             trim: None,
             ton_version: 0,
             bild_version: 0,
@@ -354,7 +357,7 @@ impl App {
                 eprintln!("TEST-GESPEICHERT {ok}");
             }
         }
-        if let (Some(ziel), false) = (self.test_export.clone(), self.projekt.clips.is_empty() || !self.offen.is_empty()) {
+        if let (Some(ziel), false) = (self.test_export.clone(), self.projekt.ist_leer() || !self.offen.is_empty()) {
             self.test_export = None;
             self.export_oeffnen();
             if let Some(mut d) = self.export_dialog.take() {
@@ -413,7 +416,7 @@ impl App {
         }
         match self.modus {
             Modus::Quelle => self.auswahl.map(Belegung::Quelle),
-            Modus::Timeline if self.projekt.clips.is_empty() => None,
+            Modus::Timeline if self.projekt.ist_leer() => None,
             // Waehrend des Ziehens in der Timeline nicht neu aufbauen
             Modus::Timeline if self.zl.zieht() && matches!(self.belegung, Some(Belegung::Timeline(_))) => self.belegung,
             Modus::Timeline => Some(Belegung::Timeline(self.projekt.version)),
@@ -654,7 +657,7 @@ impl App {
     }
 
     pub fn export_oeffnen(&mut self) {
-        if self.export_dialog.is_none() && !self.projekt.clips.is_empty() {
+        if self.export_dialog.is_none() && !self.projekt.ist_leer() {
             let k = self.export_kontext();
             let d = ExportDialog::neu(&k.clips, self.export_ordner.clone());
             self.export_dialog = Some(d);
@@ -822,7 +825,7 @@ impl App {
         g.text(&name, R::neu(name_r.x + 10.0, name_r.y, name_r.w - 10.0, name_r.h), Stil::ui(12.5), ui::LEISE);
         let bw = ui.knopf_breite(true, "Exportieren");
         let (exp, rest) = rest.rechts_ab(bw);
-        if ui.knopf(exp, Some(sym::EXPORT), "Exportieren", KnopfArt::Primaer, !self.projekt.clips.is_empty()) {
+        if ui.knopf(exp, Some(sym::EXPORT), "Exportieren", KnopfArt::Primaer, !self.projekt.ist_leer()) {
             self.export_oeffnen();
         }
         let status = if let Some((m, fehler)) = self.pv.meldung().filter(|_| self.offen.is_empty()) {
@@ -975,7 +978,7 @@ impl App {
         };
         let leer_text = match self.modus {
             Modus::Quelle if quelle.is_none() => Some("Kein Clip ausgewählt"),
-            Modus::Timeline if self.projekt.clips.is_empty() => Some("Timeline ist leer"),
+            Modus::Timeline if self.projekt.ist_leer() => Some("Timeline ist leer"),
             _ => None,
         };
         if let Some(t) = leer_text {
@@ -1047,11 +1050,23 @@ impl App {
         let b_r = g.ebene_verhaeltnis(e_b).map_or(f, |v| f.einpassen(v));
         let (p, gp) = (u.p.clamp(0.0, 1.0), 1.0 - u.p.clamp(0.0, 1.0));
         let schieben = |r: R, dx: f32| R::neu(r.x + dx, r.y, r.w, r.h);
+        // B wie im Export als volles Bild: seine schwarzen Raender (anderes
+        // Seitenverhaeltnis als das Projekt) blenden mit und verdecken A
+        let b_voll = |voll: R, b: R, deckkraft: f32| {
+            if deckkraft > 0.0 {
+                let s = Farbe::hex(0x000000).alpha(deckkraft);
+                g.flaeche(R::neu(voll.x, voll.y, voll.w, (b.y - voll.y).max(0.0)), s);
+                g.flaeche(R::neu(voll.x, b.unten(), voll.w, (voll.unten() - b.unten()).max(0.0)), s);
+                g.flaeche(R::neu(voll.x, b.y, (b.x - voll.x).max(0.0), b.h), s);
+                g.flaeche(R::neu(b.rechts(), b.y, (voll.rechts() - b.rechts()).max(0.0), b.h), s);
+            }
+            g.ebene_zeichnen(e_b, b, deckkraft);
+        };
         g.clip(f);
         let hat = match u.art {
             UeArt::Keiner | UeArt::Ueberblenden => {
                 let a = g.ebene_zeichnen(0, bild_r, 1.0);
-                g.ebene_zeichnen(e_b, b_r, p);
+                b_voll(f, b_r, p);
                 a
             }
             UeArt::Schwarzblende => {
@@ -1059,7 +1074,7 @@ impl App {
                 let wa = smoothstep(0.8, 1.0, gp) * gp;
                 let wb = (1.0 - smoothstep(0.2, 1.0, gp)) * p;
                 let a = g.ebene_zeichnen(0, bild_r, if wb < 0.999 { wa / (1.0 - wb) } else { 0.0 });
-                g.ebene_zeichnen(e_b, b_r, wb);
+                b_voll(f, b_r, wb);
                 a
             }
             UeArt::Wischen => {
@@ -1067,14 +1082,14 @@ impl App {
                 let a = g.ebene_zeichnen(0, bild_r, 1.0);
                 let grenze = f.x + gp * f.w;
                 g.clip(R::neu(grenze, f.y, (f.rechts() - grenze).max(0.0), f.h));
-                g.ebene_zeichnen(e_b, b_r, 1.0);
+                b_voll(f, b_r, 1.0);
                 g.clip_ende();
                 a
             }
             UeArt::Schieben => {
                 // A schiebt nach links hinaus, B kommt von rechts nach
                 let a = g.ebene_zeichnen(0, schieben(bild_r, -p * f.w), 1.0);
-                g.ebene_zeichnen(e_b, schieben(b_r, gp * f.w), 1.0);
+                b_voll(schieben(f, gp * f.w), schieben(b_r, gp * f.w), 1.0);
                 a
             }
             UeArt::Zoom => {

@@ -81,6 +81,11 @@ impl ExportDialog {
 
     fn sofort_ausfuehren(&mut self, g: &Grafik, k: &ExportKontext, ziel: PathBuf) {
         let (b, h) = k.aufloesung;
+        // Test: VIDEOEDITOR_TESTHDR = HEVC mit "HDR behalten" (nur Debug-Build)
+        let hdr = cfg!(debug_assertions) && std::env::var_os("VIDEOEDITOR_TESTHDR").is_some();
+        if hdr {
+            self.codec = Codec::Hevc;
+        }
         let a = Auftrag {
             clips: k.clips.clone(),
             ton_clips: k.ton_clips.clone(),
@@ -91,13 +96,16 @@ impl ExportDialog {
             fps: k.fps,
             codec: self.codec,
             qualitaet: self.qualitaet,
-            hdr_behalten: false,
+            hdr_behalten: hdr,
             ziel,
         };
         match (export::pruefen(&a), k.ffmpeg) {
             (Ok(()), Some(f)) => self.export = Some(Export::starten(a, f.to_path_buf(), k.weck.clone())),
             (Err(e), _) => self.fehler = Some(e),
             (_, None) => self.fehler = Some("ffmpeg.exe fehlt".into()),
+        }
+        if let (true, Some(e)) = (cfg!(debug_assertions), &self.fehler) {
+            eprintln!("TEST-EXPORT abgelehnt: {e}");
         }
     }
 
@@ -276,10 +284,18 @@ impl ExportDialog {
         }
 
         // Hinweise
-        let dauer: f64 = k.clips.iter().map(crate::export::ExportClip::dauer).sum::<f64>() - k.clips.iter().skip(1).filter(|c| c.uebergang.art != crate::projekt::UeArt::Keiner).map(|c| c.uebergang.dauer).sum::<f64>();
+        // Laenge: bis zum Ende des spaetesten Clips auf irgendeiner Spur (wie der Export)
+        let haupt: f64 = k.clips.iter().map(crate::export::ExportClip::dauer).sum::<f64>() - k.clips.iter().skip(1).filter(|c| c.uebergang.art != crate::projekt::UeArt::Keiner).map(|c| c.uebergang.dauer).sum::<f64>();
+        let dauer = k
+            .ton_clips
+            .iter()
+            .map(|c| c.start + (c.aus - c.ein) / c.tempo)
+            .chain(k.ueber_clips.iter().map(|c| c.start + (c.aus - c.ein) / c.tempo_wirksam()))
+            .chain(k.text_clips.iter().map(TextClip::ende))
+            .fold(haupt, f64::max);
         let info = format!(
             "{} Clips · {} · Ton AAC 192 kbit/s · Metadaten (z. B. GPS) werden nicht übernommen",
-            k.clips.len(),
+            k.clips.len() + k.ton_clips.len() + k.ueber_clips.len(),
             timecode(dauer, raten[self.bildrate])
         );
         g.text(&info, R::neu(innen.x, y + 4.0, innen.w, 18.0), Stil::ui(11.5), ui::LEISE);

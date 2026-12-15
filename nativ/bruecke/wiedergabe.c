@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <stdio.h>
 
 #include <libavformat/avformat.h>
@@ -746,6 +747,109 @@ VeQuelle *ve_vorschau_oeffnen(const char *pfad_utf8, char *fehler, int fehler_gr
     return q;
 }
 
+static int hat_transparenz(enum AVPixelFormat fmt)
+{
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
+    return d && ((d->flags & AV_PIX_FMT_FLAG_ALPHA) || fmt == AV_PIX_FMT_PAL8);
+}
+
+/* Transparente Stellen auf ein graues Schachbrett legen (wie in Bildprogrammen),
+ * sonst zeigt die Anzeige die Farbe unter dem Alpha als Flaeche. */
+static void auf_schachbrett(uint8_t *bgra, int breite, int hoehe)
+{
+    for (int y = 0; y < hoehe; y++) {
+        uint8_t *px = bgra + (size_t)y * breite * 4;
+        for (int x = 0; x < breite; x++, px += 4) {
+            int a = px[3];
+            if (a == 255) continue;
+            int grund = ((x / 6 + y / 6) & 1) ? 0x9c : 0x6c;
+            for (int k = 0; k < 3; k++)
+                px[k] = (uint8_t)((px[k] * a + grund * (255 - a) + 127) / 255);
+            px[3] = 255;
+        }
+    }
+}
+
+/* ---- HDR -> SDR fuer Vorschaubilder: dieselbe Rechnung wie der Shader in
+ * video.rs (und damit wie der Export): linear mit 1.0 = 100 cd/m2, BT.2020 ->
+ * BT.709, Hable auf dem hellsten Kanal mit Spitze 1000 cd/m2, BT.709-Kurve. */
+static double pq_linear(double e)
+{
+    const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    double p = pow(e < 0 ? 0 : e > 1 ? 1 : e, 1.0 / m2);
+    double z = p - c1;
+    return pow((z > 0 ? z : 0) / (c2 - c3 * p), 1.0 / m1) * 100.0;
+}
+
+static double hlg_szene(double e)
+{
+    const double a = 0.17883277, b = 0.28466892, c = 0.55991073;
+    e = e < 0 ? 0 : e > 1 ? 1 : e;
+    return e < 0.5 ? e * e / 3.0 : (exp((e - c) / a) + b) / 12.0;
+}
+
+static double hable(double x)
+{
+    const double a = 0.15, b = 0.50, c = 0.10, d = 0.20, e = 0.02, f = 0.30;
+    return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+}
+
+static uint8_t bt709_8bit(double l)
+{
+    l = l < 0 ? 0 : l > 1 ? 1 : l;
+    double v = l < 0.018 ? 4.5 * l : 1.099 * pow(l, 0.45) - 0.099;
+    return (uint8_t)(v * 255.0 + 0.5);
+}
+
+/* Bild (HDR, PQ oder HLG) als BGRA: erst nach RGB48 (BT.2020-Matrix), dann je Pixel abbilden */
+static int hdr_vorschau(VeQuelle *q, const AVFrame *f, int breite, int hoehe, uint8_t *bgra)
+{
+    int hlg = f->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    uint16_t *rgb = av_malloc((size_t)breite * hoehe * 6);
+    if (!rgb) return -1;
+    q->sws = sws_getCachedContext(q->sws, f->width, f->height, (enum AVPixelFormat)f->format,
+                                  breite, hoehe, AV_PIX_FMT_RGB48, SWS_BILINEAR, NULL, NULL, NULL);
+    int ok = 0;
+    if (q->sws) {
+        const int *k = sws_getCoefficients(SWS_CS_BT2020);
+        sws_setColorspaceDetails(q->sws, k, f->color_range == AVCOL_RANGE_JPEG, k, 1, 0, 1 << 16, 1 << 16);
+        uint8_t *ziel[4] = { (uint8_t *)rgb, NULL, NULL, NULL };
+        int zeile[4] = { breite * 6, 0, 0, 0 };
+        ok = sws_scale(q->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, ziel, zeile) > 0;
+    }
+    if (ok) {
+        const double weiss = hable(10.0);
+        for (size_t i = 0, n = (size_t)breite * hoehe; i < n; i++) {
+            double e[3], l[3];
+            for (int c = 0; c < 3; c++) e[c] = rgb[i * 3 + c] / 65535.0;
+            if (hlg) {
+                double s[3];
+                for (int c = 0; c < 3; c++) s[c] = hlg_szene(e[c]);
+                double ys = 0.2627 * s[0] + 0.6780 * s[1] + 0.0593 * s[2];
+                double g = pow(ys > 1e-6 ? ys : 1e-6, 0.2) * 10.0;   /* OOTF, Spitze 1000 cd/m2 */
+                for (int c = 0; c < 3; c++) e[c] = s[c] * g;
+            } else {
+                for (int c = 0; c < 3; c++) e[c] = pq_linear(e[c]);
+            }
+            l[0] = 1.6605 * e[0] - 0.5876 * e[1] - 0.0728 * e[2];
+            l[1] = -0.1246 * e[0] + 1.1329 * e[1] - 0.0083 * e[2];
+            l[2] = -0.0182 * e[0] - 0.1006 * e[1] + 1.1187 * e[2];
+            double m = 0;
+            for (int c = 0; c < 3; c++) {
+                if (l[c] < 0) l[c] = 0;
+                if (l[c] > m) m = l[c];
+            }
+            double kf = m > 1e-6 ? hable(m) / weiss / m : 0;
+            bgra[i * 4 + 0] = bt709_8bit(l[2] * kf);
+            bgra[i * 4 + 1] = bt709_8bit(l[1] * kf);
+            bgra[i * 4 + 2] = bt709_8bit(l[0] * kf);
+            bgra[i * 4 + 3] = 255;
+        }
+    }
+    av_free(rgb);
+    return ok ? 0 : -1;
+}
+
 int ve_vorschau_bild(VeQuelle *q, double sek, int breite, int hoehe, uint8_t *bgra)
 {
     AVPacket *p = av_packet_alloc();
@@ -756,14 +860,22 @@ int ve_vorschau_bild(VeQuelle *q, double sek, int breite, int hoehe, uint8_t *bg
     avcodec_flush_buffers(q->vdec);
     for (int runde = 0; runde < 2000; runde++) {
         int r = avcodec_receive_frame(q->vdec, f);
+        if (r == 0 && (f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
+            rc = hdr_vorschau(q, f, breite, hoehe, bgra);
+            av_frame_unref(f);
+            break;
+        }
         if (r == 0) {
             /* klassische swscale-API: schreibt direkt in den Zielpuffer */
             uint8_t *ziel[4] = { bgra, NULL, NULL, NULL };
             int zeile[4] = { breite * 4, 0, 0, 0 };
             q->sws = sws_getCachedContext(q->sws, f->width, f->height, (enum AVPixelFormat)f->format,
                                           breite, hoehe, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
-            if (q->sws && sws_scale(q->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, ziel, zeile) > 0)
+            if (q->sws && sws_scale(q->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, ziel, zeile) > 0) {
                 rc = 0;
+                if (hat_transparenz((enum AVPixelFormat)f->format))
+                    auf_schachbrett(bgra, breite, hoehe);
+            }
             av_frame_unref(f);
             break;
         }

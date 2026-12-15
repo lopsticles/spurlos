@@ -444,6 +444,12 @@ impl Projekt {
         self.ton_clips.iter().chain(&self.ueber_clips).map(FreiClip::ende).chain(self.text_clips.iter().map(TextClip::ende)).fold(self.haupt_dauer(), f64::max)
     }
 
+    /// Nichts auf irgendeiner Spur. Eine leere Hauptspur allein reicht nicht:
+    /// Bild-in-Bild, Texte und Ton laufen dann vor Schwarz.
+    pub fn ist_leer(&self) -> bool {
+        self.clips.is_empty() && self.ton_clips.is_empty() && self.ueber_clips.is_empty() && self.text_clips.is_empty()
+    }
+
     /// Laenge der Hauptspur (Uebergaenge ueberlappen)
     pub fn haupt_dauer(&self) -> f64 {
         self.clips.iter().map(Clip::dauer).sum::<f64>() - (1..self.clips.len()).map(|i| self.ueberlappung(i)).sum::<f64>()
