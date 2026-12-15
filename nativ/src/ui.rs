@@ -47,6 +47,13 @@ pub mod sym {
     pub const TON_ABTRENNEN: &str = "\u{E8D6}";
     pub const LAUT: &str = "\u{E767}";
     pub const STUMM: &str = "\u{E74F}";
+    pub const SPEICHERN: &str = "\u{E74E}";
+    /// Uebergang am Schnitt (Stufe 6c)
+    pub const UEBERGANG: &str = "\u{E8AB}";
+    /// Schrift (neuer Text)
+    pub const TEXT_NEU: &str = "\u{E8D2}";
+    pub const OEFFNEN: &str = "\u{E8E5}";
+    pub const NEU: &str = "\u{E7C3}";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

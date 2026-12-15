@@ -264,6 +264,21 @@ struct Quelle {
     im_clip: f64,
     dauer: f64,
     einst: TonEinst,
+    /// Uebergang (Stufe 6c): linear ueberblenden ab Zeit im Clip `ab`, `lang` Sekunden;
+    /// `rein` = einblenden (naechster Clip), sonst ausblenden. Wie FFmpeg `acrossfade` (tri).
+    ue: Option<(f64, f64, bool)>,
+}
+
+impl Quelle {
+    /// Verstaerkung fuer die Zeit `x` im Clip
+    fn faktor(&self, x: f64) -> f32 {
+        let mut g = self.einst.faktor(x, self.dauer);
+        if let Some((ab, lang, rein)) = self.ue {
+            let w = ((x - ab) / lang).clamp(0.0, 1.0) as f32;
+            g *= if rein { w } else { 1.0 - w };
+        }
+        g
+    }
 }
 
 /// Kann die Quelle `n` Frames ab `erwartet` liefern? Veraltetes wird dabei verworfen.
@@ -310,11 +325,15 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
         if t >= s.dauer - 1e-6 {
             break; // Ende der Timeline
         }
-        let Some(k) = s.segment_bei(t) else { break };
-        let seg = &s.segmente[k];
+        // Hinter dem Ende der Hauptspur (andere Spuren reichen weiter): kein Abschnitt
+        let k = s.segment_bei(t);
 
         // Stueck endet an der naechsten Grenze (Abschnitt, Beginn/Ende eines Ton-Clips)
-        let mut grenze = seg.ende().min(s.dauer);
+        let mut grenze = k.map_or(s.dauer, |k| s.segmente[k].ende().min(s.dauer));
+        // Uebergang: der naechste Clip setzt schon vor dem Ende ein
+        if let Some(n) = k.and_then(|k| s.segmente.get(k + 1)).filter(|n| n.ue_dauer() > 0.0 && n.start > t + 1e-9) {
+            grenze = grenze.min(n.start);
+        }
         for c in &s.tonclips {
             if c.start > t + 1e-9 {
                 grenze = grenze.min(c.start);
@@ -327,13 +346,25 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
 
         // Quellen sammeln
         let mut quellen: Vec<Quelle> = Vec::new();
-        let e = abschnitt_ton.get(k).copied().unwrap_or_default();
-        if !seg.standbild && !e.stumm {
-            let Some(d) = s.dek(k) else { break };
-            if d.g.fehler.get().is_none() {
-                let Some(i) = d.g.info() else { break }; // Datei wird noch geoeffnet
-                if i.hat_audio {
-                    quellen.push(Quelle { erwartet: seg.quelle(t), im_clip: t - seg.start, dauer: seg.ende() - seg.start, einst: e, d });
+        if let Some(k) = k {
+            // Im Uebergang klingen beide Clips: der aktuelle aus, der naechste ein
+            let ue = s.ue_bei(k, t);
+            let naechster = s.segmente.get(k + 1).filter(|n| n.ue_dauer() > 0.0);
+            let mut beteiligt = vec![(k, naechster.map(|n| (n.start - s.segmente[k].start, n.ue_dauer(), false)))];
+            if let Some((n, _)) = ue {
+                beteiligt.push((n, Some((0.0, s.segmente[n].ue_dauer(), true))));
+            }
+            for (k, x) in beteiligt {
+                let seg = &s.segmente[k];
+                let e = abschnitt_ton.get(k).copied().unwrap_or_default();
+                if !seg.standbild && !e.stumm {
+                    let Some(d) = s.dek(k) else { break 'stuecke };
+                    if d.g.fehler.get().is_none() {
+                        let Some(i) = d.g.info() else { break 'stuecke }; // Datei wird noch geoeffnet
+                        if i.hat_audio {
+                            quellen.push(Quelle { erwartet: seg.quelle(t), im_clip: t - seg.start, dauer: seg.ende() - seg.start, einst: e, d, ue: x });
+                        }
+                    }
                 }
             }
         }
@@ -351,7 +382,7 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
             }
             let Some(i) = d.g.info() else { break 'stuecke };
             if i.hat_audio {
-                quellen.push(Quelle { erwartet: c.quelle(t), im_clip: t - c.start, dauer: c.ende() - c.start, einst: e, d });
+                quellen.push(Quelle { erwartet: c.quelle(t), im_clip: t - c.start, dauer: c.ende() - c.start, einst: e, d, ue: None });
             }
         }
 
@@ -367,7 +398,7 @@ unsafe fn fuellen(s: &Steuer, w: &mut Schreiber, cursor: &mut f64, frei: &mut us
             let b = nehmen(&q.d, q.erwartet, n);
             for (f, paar) in b.roh.chunks_exact(2).enumerate() {
                 let i = b.luecke + f;
-                let g = q.einst.faktor(q.im_clip + i as f64 / RATE as f64, q.dauer);
+                let g = q.faktor(q.im_clip + i as f64 / RATE as f64);
                 mix[i * 2] += paar[0] * g;
                 mix[i * 2 + 1] += paar[1] * g;
             }

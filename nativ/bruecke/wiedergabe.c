@@ -57,6 +57,7 @@ struct VeQuelle {
     AVBufferRef *hw;
     int hw_art;
     SwsContext *sws;
+    SwsContext *sws_a;     /* Alpha herausholen (transparente Bilder) */
     SwrContext *swr;
     AVFrame *vroh, *aroh;
     double start;          /* Sekunden, wird von allen Zeiten abgezogen */
@@ -276,6 +277,7 @@ void ve_quelle_schliessen(VeQuelle *q)
     rueckleser_frei(&q->rl);
     av_buffer_unref(&q->hw);
     sws_freeContext(q->sws);
+    sws_freeContext(q->sws_a);
     swr_free(&q->swr);
     av_channel_layout_uninit(&q->swr_ein);
     avformat_close_input(&q->fmt);
@@ -395,6 +397,29 @@ static AVFrame *umwandeln(VeQuelle *q, AVFrame *ein)
     ziel->best_effort_timestamp = ein->best_effort_timestamp;
     ziel->duration = ein->duration;
     return ziel;
+}
+
+/* Alpha eines Software-Bildes mit Transparenz (PNG-Logo) als eigene 8-Bit-Ebene:
+ * nach YUVA420P wandeln, davon wird nur data[3] (volle Aufloesung) benutzt.
+ * NULL = Quelle ohne Alpha (oder Fehler: dann eben undurchsichtig). */
+static AVFrame *alpha_holen(VeQuelle *q, const AVFrame *ein)
+{
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)ein->format);
+    AVFrame *a;
+    if (!d || !(d->flags & AV_PIX_FMT_FLAG_ALPHA) || (d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return NULL;
+    a = av_frame_alloc();
+    if (!a) return NULL;
+    a->format = AV_PIX_FMT_YUVA420P;
+    a->width = ein->width;
+    a->height = ein->height;
+    q->sws_a = sws_getCachedContext(q->sws_a, ein->width, ein->height, (enum AVPixelFormat)ein->format,
+                                    a->width, a->height, AV_PIX_FMT_YUVA420P, SWS_BILINEAR, NULL, NULL, NULL);
+    if (av_frame_get_buffer(a, 0) < 0 || !q->sws_a ||
+        sws_scale(q->sws_a, (const uint8_t *const *)ein->data, ein->linesize, 0, ein->height, a->data, a->linesize) <= 0) {
+        av_frame_free(&a);
+        return NULL;
+    }
+    return a;
 }
 
 /* D3D12-Bild in den RAM holen: Kopierschlange wartet (auf der GPU) auf den
@@ -524,7 +549,7 @@ static AVFrame *d3d12_holen(VeQuelle *q, const AVFrame *roh)
 
 int ve_video_empfangen(VeQuelle *q, VeBild **bild, double verwerfen_bis)
 {
-    AVFrame *roh = q->vroh, *aus = NULL;
+    AVFrame *roh = q->vroh, *aus = NULL, *alpha = NULL;
     VeBild *b;
     int rc, hw = 0;
 
@@ -567,15 +592,21 @@ int ve_video_empfangen(VeQuelle *q, VeBild **bild, double verwerfen_bis)
     if (!aus) return AVERROR(ENOMEM);
 
     if (aus->format != AV_PIX_FMT_NV12 && aus->format != AV_PIX_FMT_P010) {
-        AVFrame *z = umwandeln(q, aus);
+        AVFrame *z;
+        alpha = alpha_holen(q, aus);
+        z = umwandeln(q, aus);
         av_frame_free(&aus);
-        if (!z) return AVERROR(EIO);
+        if (!z) {
+            av_frame_free(&alpha);
+            return AVERROR(EIO);
+        }
         aus = z;
     }
 
     b = calloc(1, sizeof(VeBild));
     if (!b) {
         av_frame_free(&aus);
+        av_frame_free(&alpha);
         return AVERROR(ENOMEM);
     }
     {
@@ -595,6 +626,11 @@ int ve_video_empfangen(VeQuelle *q, VeBild **bild, double verwerfen_bis)
         b->transfer = (int)aus->color_trc;
         b->primaer = (int)aus->color_primaries;
         b->intern = aus;
+        if (alpha) {
+            b->alpha = alpha->data[3];
+            b->alpha_zeile = alpha->linesize[3];
+            b->intern_alpha = alpha;
+        }
     }
     *bild = b;
     return 0;
@@ -605,6 +641,8 @@ void ve_bild_frei(VeBild *b)
     AVFrame *f;
     if (!b) return;
     f = b->intern;
+    av_frame_free(&f);
+    f = b->intern_alpha;
     av_frame_free(&f);
     free(b);
 }
@@ -753,5 +791,15 @@ void ve_quelle_nur_ton(VeQuelle *q)
     if (q->vi >= 0) {
         q->fmt->streams[q->vi]->discard = AVDISCARD_ALL;
         avcodec_free_context(&q->vdec);
+    }
+}
+
+/* Nur Bild (Bild-in-Bild, Stufe 5): Tonstrom gar nicht lesen - der Ton dieses
+ * Clips laeuft ueber einen eigenen Nur-Ton-Dekodierer. */
+void ve_quelle_nur_bild(VeQuelle *q)
+{
+    if (q->ai >= 0) {
+        q->fmt->streams[q->ai]->discard = AVDISCARD_ALL;
+        avcodec_free_context(&q->adec);
     }
 }

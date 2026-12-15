@@ -6,7 +6,7 @@
 use crate::filmstreifen::Filmstreifen;
 use crate::grafik::{Farbe, Stil, R};
 use crate::medien::MedienInfo;
-use crate::projekt::{Projekt, TONSPUREN_MAX};
+use crate::projekt::{Clip, FreiClip, Projekt, TextClip, TextStil, BILDSPUREN_MAX, TEXTSPUREN_MAX, TONSPUREN_MAX};
 use crate::wellenform::{Wellenform, PRO_SEKUNDE};
 use crate::ui::{self, sym, KnopfArt, Ui};
 
@@ -17,6 +17,10 @@ const SPUR_H: f32 = 64.0;
 /// Hoehe einer Tonspur und Abstand
 const TON_H: f32 = 40.0;
 const TON_ABSTAND: f32 = 4.0;
+/// Hoehe einer Bild-in-Bild-Spur (Abstand wie bei den Tonspuren)
+const UEBER_H: f32 = 46.0;
+/// Hoehe einer Textspur
+const TEXT_H: f32 = 30.0;
 /// Fangbereich der Kanten und des Kopfes (DIP)
 const FANG: f32 = 8.0;
 const PPS_MIN: f32 = 0.5;
@@ -26,8 +30,12 @@ enum Ziehen {
     Kopf,
     Trim { id: u32, links: bool, ein0: f64, aus0: f64, x0: f32 },
     Clip { id: u32, x0: f32, bewegt: bool },
-    TonClip { id: u32, x0: f32, start0: f64, bewegt: bool },
-    TonTrim { id: u32, links: bool, ein0: f64, aus0: f64, x0: f32 },
+    /// Frei platzierter Clip (Tonspur oder Bild-in-Bild)
+    Frei { id: u32, x0: f32, start0: f64, bewegt: bool },
+    FreiTrim { id: u32, links: bool, ein0: f64, aus0: f64, x0: f32 },
+    /// Text verschieben bzw. Anfang/Ende ziehen (Stufe 6)
+    Text { id: u32, x0: f32, start0: f64, bewegt: bool },
+    TextTrim { id: u32, links: bool, start0: f64, ende0: f64, x0: f32 },
     Zoom,
 }
 
@@ -59,17 +67,32 @@ pub struct Zeitleiste {
     pub pps: f32,
     pub scroll: f32,
     pub auswahl: Option<u32>,
+    /// Gewaehlter Uebergang (Stufe 6c): ID des Clips, an dessen Anfang er liegt.
+    /// Schliesst `auswahl` aus.
+    pub ue_auswahl: Option<u32>,
     ziehen: Option<Ziehen>,
     /// Innenbereich des letzten Bildes (fuer Einfuegen von aussen, Anpassen)
     koerper: R,
     /// Oberkante der ersten Tonspur und Zahl der gezeigten Tonspuren
     ton_y: f32,
     ton_n: usize,
+    /// Oberkante der obersten Bild-in-Bild-Spur und Zahl der gezeigten
+    ueber_y: f32,
+    ueber_n: usize,
+    /// Oberkante der obersten Textspur und Zahl der gezeigten
+    text_y: f32,
+    text_n: usize,
+    /// Neuer Text hatte keinen Platz (die App meldet es)
+    pub text_voll: bool,
+    /// Eben angelegter Text (die App beginnt gleich die Eingabe)
+    pub text_angelegt: Option<u32>,
+    /// Anpassen, sobald die Breite bekannt ist (Projekt beim Start geoeffnet)
+    anpassen_offen: Option<f64>,
 }
 
 impl Default for Zeitleiste {
     fn default() -> Self {
-        Zeitleiste { pps: 40.0, scroll: 0.0, auswahl: None, ziehen: None, koerper: R::default(), ton_y: 0.0, ton_n: 1 }
+        Zeitleiste { pps: 40.0, scroll: 0.0, auswahl: None, ue_auswahl: None, ziehen: None, koerper: R::default(), ton_y: 0.0, ton_n: 1, ueber_y: 0.0, ueber_n: 1, text_y: 0.0, text_n: 1, text_voll: false, text_angelegt: None, anpassen_offen: None }
     }
 }
 
@@ -91,26 +114,60 @@ impl Zeitleiste {
         self.koerper.enthaelt(p)
     }
 
-    /// Zieht oder trimmt gerade einen Ton-Clip? Dann bleiben Panelhoehe und Spurzahl
-    /// stehen, sonst rutschen die Spuren unter der Maus weg.
-    fn zieht_ton(&self) -> bool {
-        matches!(self.ziehen, Some(Ziehen::TonClip { .. }) | Some(Ziehen::TonTrim { .. }))
+    /// Zieht oder trimmt gerade einen frei platzierten Clip? Dann bleiben Panelhoehe
+    /// und Spurzahlen stehen, sonst rutschen die Spuren unter der Maus weg.
+    fn zieht_frei(&self) -> bool {
+        matches!(self.ziehen, Some(Ziehen::Frei { .. } | Ziehen::FreiTrim { .. } | Ziehen::Text { .. } | Ziehen::TextTrim { .. }))
     }
 
-    /// Benoetigte Hoehe des Panels (Hauptspur + gezeigte Tonspuren)
+    /// Gezeigte Ton- und Bild-in-Bild-Spuren: die benutzten plus eine leere zum Hineinziehen
+    fn spurzahlen(p: &Projekt) -> (usize, usize, usize) {
+        ((p.tonspuren() + 1).min(TONSPUREN_MAX), (p.bildspuren() + 1).min(BILDSPUREN_MAX), (p.textspuren() + 1).min(TEXTSPUREN_MAX))
+    }
+
+    /// Benoetigte Hoehe des Panels (Bild-in-Bild-, Haupt- und Tonspuren)
     pub fn hoehe(&self, p: &Projekt) -> f32 {
-        let n = if self.zieht_ton() { self.ton_n } else { (p.tonspuren() + 1).min(TONSPUREN_MAX) };
-        34.0 + 2.0 + LINEAL_H + 8.0 + SPUR_H + 8.0 + n as f32 * (TON_H + TON_ABSTAND) + 26.0
+        let (n, u, t) = if self.zieht_frei() { (self.ton_n, self.ueber_n, self.text_n) } else { Self::spurzahlen(p) };
+        34.0 + 2.0 + LINEAL_H + 8.0 + t as f32 * (TEXT_H + TON_ABSTAND) + u as f32 * (UEBER_H + TON_ABSTAND) + SPUR_H + 8.0 + n as f32 * (TON_H + TON_ABSTAND) + 26.0
     }
 
     fn ton_r(&self, spur: usize) -> R {
         R::neu(self.koerper.x, self.ton_y + spur as f32 * (TON_H + TON_ABSTAND), self.koerper.w, TON_H)
     }
 
-    /// Tonspur unter dem Punkt (nur gezeigte Spuren)
-    fn spur_bei(&self, y: f32) -> Option<usize> {
-        (0..self.ton_n).find(|&s| {
-            let r = self.ton_r(s);
+    /// Bild-in-Bild-Spur: hoehere Spuren liegen oben (wie im Bild obenauf)
+    fn ueber_r(&self, spur: usize) -> R {
+        let reihe = self.ueber_n.saturating_sub(1 + spur);
+        R::neu(self.koerper.x, self.ueber_y + reihe as f32 * (UEBER_H + TON_ABSTAND), self.koerper.w, UEBER_H)
+    }
+
+    /// Textspur: hoehere Spuren liegen oben
+    fn text_r(&self, spur: usize) -> R {
+        let reihe = self.text_n.saturating_sub(1 + spur);
+        R::neu(self.koerper.x, self.text_y + reihe as f32 * (TEXT_H + TON_ABSTAND), self.koerper.w, TEXT_H)
+    }
+
+    fn text_spur_bei(&self, y: f32) -> Option<usize> {
+        (0..self.text_n).find(|&s| {
+            let r = self.text_r(s);
+            y >= r.y - TON_ABSTAND / 2.0 && y < r.unten() + TON_ABSTAND / 2.0
+        })
+    }
+
+    fn text_clip_r(&self, c: &TextClip) -> R {
+        let r = self.text_r(c.spur);
+        R::neu(self.x(c.start), r.y, (c.dauer as f32 * self.pps).max(3.0), r.h)
+    }
+
+    fn spur_r(&self, bild: bool, spur: usize) -> R {
+        if bild { self.ueber_r(spur) } else { self.ton_r(spur) }
+    }
+
+    /// Ton- (`bild` = false) oder Bild-in-Bild-Spur unter dem Punkt (nur gezeigte Spuren)
+    fn spur_bei(&self, bild: bool, y: f32) -> Option<usize> {
+        let n = if bild { self.ueber_n } else { self.ton_n };
+        (0..n).find(|&s| {
+            let r = self.spur_r(bild, s);
             y >= r.y - TON_ABSTAND / 2.0 && y < r.unten() + TON_ABSTAND / 2.0
         })
     }
@@ -121,19 +178,52 @@ impl Zeitleiste {
         if !self.koerper.enthaelt(m) {
             return None;
         }
-        self.spur_bei(m.1).map(|s| (self.t(m.0), s))
+        self.spur_bei(false, m.1).map(|s| (self.t(m.0), s))
+    }
+
+    /// Wie `ton_ziel`, fuer die Bild-in-Bild-Spuren
+    pub fn ueber_ziel(&self, m: (f32, f32)) -> Option<(f64, usize)> {
+        if !self.koerper.enthaelt(m) {
+            return None;
+        }
+        self.spur_bei(true, m.1).map(|s| (self.t(m.0), s))
     }
 
     /// Einfuegestelle (Index) fuer die Maus-x
     pub fn einfuege_index(&self, p: &Projekt, x: f32) -> usize {
-        let mut s = 0.0;
+        let y = self.koerper.y;
+        self.haupt_rechtecke(p, R::neu(0.0, y, 0.0, 1.0)).iter().position(|(_, r)| x < r.x + r.w / 2.0).unwrap_or(p.clips.len())
+    }
+
+    /// Rechtecke der Clips der Hauptspur in der Spur `spur`. Ueberlappen sich zwei Clips
+    /// (Uebergang), stossen ihre Rechtecke in der Mitte der Ueberlappung aneinander.
+    fn haupt_rechtecke(&self, p: &Projekt, spur: R) -> Vec<(Clip, R)> {
+        let n = p.clips.len();
+        let mut start = 0.0;
+        let mut v = Vec::with_capacity(n);
         for (i, c) in p.clips.iter().enumerate() {
-            if x < self.x(s + c.dauer() / 2.0) {
-                return i;
-            }
-            s += c.dauer();
+            let rein = p.ueberlappung(i);
+            start -= rein;
+            let raus = if i + 1 < n { p.ueberlappung(i + 1) } else { 0.0 };
+            let (a, b) = (start + rein / 2.0, start + c.dauer() - raus / 2.0);
+            v.push((*c, R::neu(self.x(a), spur.y, ((b - a) as f32 * self.pps).max(3.0), spur.h)));
+            start += c.dauer();
         }
-        p.clips.len()
+        v
+    }
+
+    /// Knopf fuer den Uebergang am Schnitt vor Clip `i` (i >= 1) und die Ueberlappung (x0, x1)
+    fn ue_knoepfe(&self, p: &Projekt, spur: R) -> Vec<(usize, R, (f32, f32))> {
+        let rechtecke = self.haupt_rechtecke(p, spur);
+        (1..rechtecke.len())
+            .filter(|&i| rechtecke[i - 1].1.w >= 14.0 && rechtecke[i].1.w >= 14.0)
+            .map(|i| {
+                let x = rechtecke[i].1.x;
+                let d = p.ueberlappung(i);
+                let s = p.start(i);
+                (i, R::neu(x - 9.0, spur.y + spur.h / 2.0 - 9.0, 18.0, 18.0), (self.x(s), self.x(s + d)))
+            })
+            .collect()
     }
 
     pub fn zoomen(&mut self, pps: f32, anker_x: Option<f32>, kopf: f64) {
@@ -145,6 +235,10 @@ impl Zeitleiste {
     }
 
     pub fn anpassen(&mut self, dauer: f64) {
+        if self.koerper.w < 100.0 {
+            self.anpassen_offen = Some(dauer);
+            return;
+        }
         let d = dauer.max(1.0) as f32;
         self.pps = ((self.koerper.w - X0 - 40.0) / d).clamp(PPS_MIN, PPS_MAX);
         self.scroll = 0.0;
@@ -166,8 +260,14 @@ impl Zeitleiste {
         g.flaeche(r, ui::PANEL);
         let (kopfzeile, koerper) = r.oben_ab(34.0);
         self.koerper = koerper.innen_xy(0.0, 2.0);
-        if self.auswahl.is_some_and(|id| k.projekt.index(id).is_none() && k.projekt.ton_clip(id).is_none()) {
+        if let Some(d) = self.anpassen_offen.take() {
+            self.anpassen(d);
+        }
+        if self.auswahl.is_some_and(|id| k.projekt.index(id).is_none() && k.projekt.frei_clip(id).is_none() && k.projekt.text_clip(id).is_none()) {
             self.auswahl = None;
+        }
+        if self.ue_auswahl.is_some_and(|id| k.projekt.index(id).is_none_or(|i| i == 0)) {
+            self.ue_auswahl = None;
         }
         self.kopfzeile(ui, kopfzeile, &mut k);
         let (medien, film) = (k.medien, k.film);
@@ -189,50 +289,76 @@ impl Zeitleiste {
         }
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
-        let lineal = R::neu(self.koerper.x, self.koerper.y, self.koerper.w, LINEAL_H);
-        let spur = R::neu(self.koerper.x, lineal.unten() + 8.0, self.koerper.w, SPUR_H);
-        self.ton_y = spur.unten() + 8.0;
-        if !self.zieht_ton() {
-            self.ton_n = (p.tonspuren() + 1).min(TONSPUREN_MAX);
+        if !self.zieht_frei() {
+            (self.ton_n, self.ueber_n, self.text_n) = Self::spurzahlen(p);
         }
+        let lineal = R::neu(self.koerper.x, self.koerper.y, self.koerper.w, LINEAL_H);
+        self.text_y = lineal.unten() + 8.0;
+        self.ueber_y = self.text_y + self.text_n as f32 * (TEXT_H + TON_ABSTAND);
+        let spur = R::neu(self.koerper.x, self.ueber_y + self.ueber_n as f32 * (UEBER_H + TON_ABSTAND), self.koerper.w, SPUR_H);
+        self.ton_y = spur.unten() + 8.0;
         let wellen = k.wellen;
 
-        // --- Maus druecken
-        let mut ton_getroffen = false;
+        // --- Maus druecken: zuerst frei platzierte Clips (Bild-in-Bild, Ton)
+        let mut frei_getroffen = false;
+        // Texte zuerst (liegen ganz oben)
         if ui.gedrueckt_in(self.koerper) {
             let m = ui.e.maus;
-            for c in p.ton_clips.clone().iter() {
-                let cr = self.ton_clip_r(c);
+            if let Some(c) = p.text_clips.iter().find(|c| self.text_clip_r(c).enthaelt(m)).cloned() {
+                let cr = self.text_clip_r(&c);
+                frei_getroffen = true;
+                aktionen.push(Aktion::Fokus);
+                self.auswahl = Some(c.id);
+                p.merken();
+                let griff = if cr.w > 3.0 * FANG { FANG } else { cr.w / 4.0 };
+                self.ziehen = Some(if m.0 < cr.x + griff || m.0 > cr.rechts() - griff {
+                    Ziehen::TextTrim { id: c.id, links: m.0 < cr.x + griff, start0: c.start, ende0: c.ende(), x0: m.0 }
+                } else {
+                    Ziehen::Text { id: c.id, x0: m.0, start0: c.start, bewegt: false }
+                });
+            }
+        }
+        if ui.gedrueckt_in(self.koerper) && !frei_getroffen {
+            let m = ui.e.maus;
+            let alle: Vec<(FreiClip, bool)> = p.ueber_clips.iter().map(|c| (*c, true)).chain(p.ton_clips.iter().map(|c| (*c, false))).collect();
+            for (c, bild) in alle {
+                let cr = self.frei_r(&c, bild);
                 if cr.enthaelt(m) {
-                    ton_getroffen = true;
+                    frei_getroffen = true;
                     aktionen.push(Aktion::Fokus);
                     self.auswahl = Some(c.id);
                     p.merken();
                     let griff = if cr.w > 3.0 * FANG { FANG } else { cr.w / 4.0 };
                     self.ziehen = Some(if m.0 < cr.x + griff || m.0 > cr.rechts() - griff {
-                        Ziehen::TonTrim { id: c.id, links: m.0 < cr.x + griff, ein0: c.ein, aus0: c.aus, x0: m.0 }
+                        Ziehen::FreiTrim { id: c.id, links: m.0 < cr.x + griff, ein0: c.ein, aus0: c.aus, x0: m.0 }
                     } else {
-                        Ziehen::TonClip { id: c.id, x0: m.0, start0: c.start, bewegt: false }
+                        Ziehen::Frei { id: c.id, x0: m.0, start0: c.start, bewegt: false }
                     });
                     break;
                 }
             }
         }
-        if ui.gedrueckt_in(self.koerper) && !ton_getroffen {
+        // Uebergangs-Knopf am Schnitt (liegt ueber den Trimm-Griffen)
+        if ui.gedrueckt_in(self.koerper) && !frei_getroffen {
+            let m = ui.e.maus;
+            if let Some((i, _, _)) = self.ue_knoepfe(p, spur).into_iter().find(|k| k.1.innen(-2.0).enthaelt(m)) {
+                frei_getroffen = true;
+                aktionen.push(Aktion::Fokus);
+                self.auswahl = None;
+                self.ue_auswahl = Some(p.clips[i].id);
+            }
+        }
+        if ui.gedrueckt_in(self.koerper) && frei_getroffen && self.auswahl.is_some() {
+            self.ue_auswahl = None;
+        }
+        if ui.gedrueckt_in(self.koerper) && !frei_getroffen {
             aktionen.push(Aktion::Fokus);
             let m = ui.e.maus;
-            let mut treffer = None;
-            let mut s = 0.0;
-            for c in &p.clips {
-                let cr = R::neu(self.x(s), spur.y, (c.dauer() as f32 * self.pps).max(3.0), spur.h);
-                if cr.enthaelt(m) {
-                    treffer = Some((*c, cr));
-                }
-                s += c.dauer();
-            }
+            let treffer = self.haupt_rechtecke(p, spur).into_iter().rfind(|(_, cr)| cr.enthaelt(m));
             match treffer {
                 Some((c, cr)) => {
                     self.auswahl = Some(c.id);
+                    self.ue_auswahl = None;
                     let griff = if cr.w > 3.0 * FANG { FANG } else { cr.w / 4.0 };
                     if m.0 < cr.x + griff || m.0 > cr.rechts() - griff {
                         p.merken();
@@ -303,8 +429,9 @@ impl Zeitleiste {
                     self.ziehen = Some(Ziehen::Clip { id, x0, bewegt });
                 }
             }
-            Some(Ziehen::TonClip { id, x0, start0, bewegt }) => {
-                let bewegt = bewegt || (mx - x0).abs() >= 4.0 || self.spur_bei(ui.e.maus.1).is_some_and(|s| Some(s) != p.ton_clip(id).map(|c| c.spur));
+            Some(Ziehen::Frei { id, x0, start0, bewegt }) => {
+                let (alt_spur, bild) = p.frei_clip(id).map_or((0, false), |(c, b)| (c.spur, b));
+                let bewegt = bewegt || (mx - x0).abs() >= 4.0 || self.spur_bei(bild, ui.e.maus.1).is_some_and(|s| s != alt_spur);
                 if bewegt {
                     let mut start = (start0 + ((mx - x0) / self.pps) as f64).max(0.0);
                     // am Kopf und an 0 einrasten
@@ -314,37 +441,73 @@ impl Zeitleiste {
                     if (start as f32) * self.pps < FANG {
                         start = 0.0;
                     }
-                    let spur = self.spur_bei(ui.e.maus.1).or_else(|| p.ton_clip(id).map(|c| c.spur)).unwrap_or(0);
-                    if !p.ton_verschieben(id, start, spur) {
+                    let spur = self.spur_bei(bild, ui.e.maus.1).unwrap_or(alt_spur);
+                    if !p.frei_verschieben(id, start, spur) {
                         // auf der Wunschspur belegt: wenigstens zeitlich mitgehen
-                        if let Some(alt) = p.ton_clip(id).map(|c| c.spur) {
-                            p.ton_verschieben(id, start, alt);
+                        if let Some(alt) = p.frei_clip(id).map(|(c, _)| c.spur) {
+                            p.frei_verschieben(id, start, alt);
                         }
                     }
                 }
                 if ende {
                     p.merken_ohne_wirkung_verwerfen();
                 } else {
-                    self.ziehen = Some(Ziehen::TonClip { id, x0, start0, bewegt });
+                    self.ziehen = Some(Ziehen::Frei { id, x0, start0, bewegt });
                 }
             }
-            Some(Ziehen::TonTrim { id, links, ein0, aus0, x0 }) => {
-                let tempo = p.ton_clip(id).map_or(1.0, |c| c.tempo);
+            Some(Ziehen::FreiTrim { id, links, ein0, aus0, x0 }) => {
+                let tempo = p.frei_clip(id).map_or(1.0, |(c, _)| c.tempo);
                 let dt = ((mx - x0) / self.pps) as f64 * tempo;
                 if links {
-                    p.ton_trimmen(id, ein0 + dt, aus0, medien);
-                } else if let Some(c) = p.ton_clip(id).copied() {
+                    p.frei_trimmen(id, ein0 + dt, aus0, medien);
+                } else if let Some(c) = p.frei_clip(id).map(|(c, _)| *c) {
                     let mut aus = aus0 + dt;
                     let kante = c.start + (aus - c.ein) / tempo;
                     if ((kante - k.kopf).abs() as f32) * self.pps < FANG {
                         aus = (k.kopf - c.start) * tempo + c.ein;
                     }
-                    p.ton_trimmen(id, c.ein, aus, medien);
+                    p.frei_trimmen(id, c.ein, aus, medien);
                 }
                 if ende {
                     p.merken_ohne_wirkung_verwerfen();
                 } else {
-                    self.ziehen = Some(Ziehen::TonTrim { id, links, ein0, aus0, x0 });
+                    self.ziehen = Some(Ziehen::FreiTrim { id, links, ein0, aus0, x0 });
+                }
+            }
+            Some(Ziehen::Text { id, x0, start0, bewegt }) => {
+                let alt_spur = p.text_clip(id).map_or(0, |c| c.spur);
+                let bewegt = bewegt || (mx - x0).abs() >= 4.0 || self.text_spur_bei(ui.e.maus.1).is_some_and(|s| s != alt_spur);
+                if bewegt {
+                    let mut start = (start0 + ((mx - x0) / self.pps) as f64).max(0.0);
+                    if ((start - k.kopf).abs() as f32) * self.pps < FANG {
+                        start = k.kopf;
+                    }
+                    if (start as f32) * self.pps < FANG {
+                        start = 0.0;
+                    }
+                    let spur = self.text_spur_bei(ui.e.maus.1).unwrap_or(alt_spur);
+                    if !p.text_verschieben(id, start, spur) {
+                        p.text_verschieben(id, start, alt_spur);
+                    }
+                }
+                if ende {
+                    p.merken_ohne_wirkung_verwerfen();
+                } else {
+                    self.ziehen = Some(Ziehen::Text { id, x0, start0, bewegt });
+                }
+            }
+            Some(Ziehen::TextTrim { id, links, start0, ende0, x0 }) => {
+                let dt = ((mx - x0) / self.pps) as f64;
+                let einrasten = |t: f64| if ((t - k.kopf).abs() as f32) * self.pps < FANG { k.kopf } else { t };
+                if links {
+                    p.text_trimmen(id, einrasten(start0 + dt), ende0);
+                } else {
+                    p.text_trimmen(id, start0, einrasten(ende0 + dt));
+                }
+                if ende {
+                    p.merken_ohne_wirkung_verwerfen();
+                } else {
+                    self.ziehen = Some(Ziehen::TextTrim { id, links, start0, ende0, x0 });
                 }
             }
             Some(Ziehen::Zoom) if !ende => self.ziehen = Some(Ziehen::Zoom),
@@ -359,11 +522,10 @@ impl Zeitleiste {
             g.rund(spur.innen_xy(X0, 0.0), 6.0, ui::PANEL_2.alpha(0.5));
             g.text(hinweis, spur, Stil::ui(12.0).mitte(), ui::LEISE);
         }
-        let mut s = 0.0;
         let mut gezogen = None;
-        for c in &p.clips {
-            let cr = R::neu(self.x(s), spur.y, (c.dauer() as f32 * self.pps).max(3.0), spur.h);
-            s += c.dauer();
+        let rechtecke = self.haupt_rechtecke(p, spur);
+        for (c, cr) in &rechtecke {
+            let (c, cr) = (c, *cr);
             if let Some(Ziehen::Clip { id, x0, bewegt: true }) = &self.ziehen {
                 if *id == c.id {
                     gezogen = Some((*c, R::neu(cr.x + mx - x0, cr.y, cr.w, cr.h)));
@@ -376,8 +538,31 @@ impl Zeitleiste {
             }
             self.clip_zeichnen(ui, cr, c, medien, film, wellen, 1.0);
         }
+        // Uebergaenge: Ueberlappung als Band, Knopf am Schnitt
+        if gezogen.is_none() {
+            for (i, kr, (x0, x1)) in self.ue_knoepfe(p, spur) {
+                let id = p.clips[i].id;
+                let gewaehlt = self.ue_auswahl == Some(id);
+                let aktiv = p.ueberlappung(i) > 0.0;
+                if aktiv {
+                    let band = R::neu(x0, spur.y + 3.0, (x1 - x0).max(2.0), spur.h - 6.0);
+                    g.rund(band, 3.0, ui::AKZENT.alpha(if gewaehlt { 0.35 } else { 0.2 }));
+                    g.rund_rahmen(band, 3.0, ui::AKZENT.alpha(if gewaehlt { 0.9 } else { 0.5 }), 1.0);
+                }
+                let ueber = ui.ueber(kr.innen(-2.0));
+                if aktiv || gewaehlt || ueber {
+                    let grund = if gewaehlt || aktiv { ui::AKZENT } else { ui::PANEL_2 };
+                    g.rund(kr, 9.0, grund);
+                    g.rund_rahmen(kr, 9.0, if gewaehlt { Farbe::hex(0xffffff) } else { Farbe::hex(0x000000).alpha(0.6) }, if gewaehlt { 1.5 } else { 1.0 });
+                    g.text(sym::UEBERGANG, kr, Stil::symbol(10.0), if gewaehlt || aktiv { ui::AUF_AKZENT } else { ui::TEXT });
+                } else {
+                    // unauffaellig: kleiner Punkt, damit man weiss, wo man klicken kann
+                    g.rund(R::neu(kr.x + 6.0, kr.y + 6.0, 6.0, 6.0), 3.0, ui::TEXT.alpha(0.45));
+                }
+            }
+        }
         // Einfuegemarke (Clip verschieben oder Medium von aussen)
-        let ueber_ton = k.von_aussen.is_some_and(|x| self.ton_ziel((x, ui.e.maus.1)).is_some());
+        let ueber_ton = k.von_aussen.is_some_and(|x| self.ton_ziel((x, ui.e.maus.1)).is_some() || self.ueber_ziel((x, ui.e.maus.1)).is_some());
         let marke_x = match (&gezogen, k.von_aussen) {
             (Some(_), _) => Some(mx),
             (None, Some(x)) if !ueber_ton => Some(x),
@@ -385,7 +570,7 @@ impl Zeitleiste {
         };
         if let Some(x) = marke_x {
             let i = self.einfuege_index(p, x);
-            let mx = self.x(p.start(i));
+            let mx = rechtecke.get(i).map_or_else(|| self.x(p.haupt_dauer()), |(_, r)| r.x);
             g.rund(R::neu(mx - 1.5, spur.y - 4.0, 3.0, spur.h + 8.0), 1.5, ui::AKZENT);
         }
         if let Some((c, cr)) = gezogen {
@@ -402,15 +587,49 @@ impl Zeitleiste {
             g.text("Tonspur – Musik oder abgetrennten Ton hierher ziehen", r, Stil::ui(11.0).mitte(), ui::LEISE.alpha(0.7));
         }
         for c in &p.ton_clips {
-            let cr = self.ton_clip_r(c);
+            let cr = self.frei_r(c, false);
             if cr.rechts() < self.koerper.x || cr.x > self.koerper.rechts() {
                 continue;
             }
             self.ton_clip_zeichnen(ui, cr, c, medien, wellen);
         }
-        // Einfuegemarke fuer Ton von aussen
-        if let Some((t, s)) = k.von_aussen.and_then(|x| self.ton_ziel((x, ui.e.maus.1))) {
-            let r = self.ton_r(s);
+        // Bild-in-Bild-Spuren
+        for s in 0..self.ueber_n {
+            g.rund(self.ueber_r(s), 6.0, ui::PANEL_2.alpha(0.35));
+        }
+        if p.ueber_clips.is_empty() {
+            let r = self.ueber_r(0);
+            g.text("Bild-in-Bild – Video oder Foto hierher ziehen", r, Stil::ui(11.0).mitte(), ui::LEISE.alpha(0.7));
+        }
+        for c in &p.ueber_clips {
+            let cr = self.frei_r(c, true);
+            if cr.rechts() < self.koerper.x || cr.x > self.koerper.rechts() {
+                continue;
+            }
+            // wie ein Clip der Hauptspur (Filmstreifen, Name, Ton-Leiste), nur flacher
+            let als_clip = Clip { id: c.id, medien_id: c.medien_id, ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, uebergang: Default::default() };
+            self.clip_zeichnen(ui, cr, &als_clip, medien, film, wellen, 1.0);
+        }
+        // Textspuren
+        for s in 0..self.text_n {
+            g.rund(self.text_r(s), 6.0, ui::PANEL_2.alpha(0.35));
+        }
+        if p.text_clips.is_empty() {
+            g.text("Texte – mit dem Schrift-Knopf oben einen Text am Abspielkopf anlegen", self.text_r(0), Stil::ui(11.0).mitte(), ui::LEISE.alpha(0.7));
+        }
+        for c in &p.text_clips {
+            let cr = self.text_clip_r(c);
+            if cr.rechts() < self.koerper.x || cr.x > self.koerper.rechts() {
+                continue;
+            }
+            self.text_clip_zeichnen(ui, cr, c);
+        }
+        // Einfuegemarke fuer Ton bzw. Bild-in-Bild von aussen
+        let ziel = k.von_aussen.and_then(|x| {
+            let m = (x, ui.e.maus.1);
+            self.ton_ziel(m).map(|(t, s)| (t, self.ton_r(s))).or_else(|| self.ueber_ziel(m).map(|(t, s)| (t, self.ueber_r(s))))
+        });
+        if let Some((t, r)) = ziel {
             let x = self.x(t);
             g.rund(R::neu(x - 1.5, r.y - 2.0, 3.0, r.h + 4.0), 1.5, ui::AKZENT);
         }
@@ -477,7 +696,10 @@ impl Zeitleiste {
                 self.loeschen(p, id);
             }
         }
-        if knopf(&mut x, sym::SCHNEIDEN, n > 0) {
+        if knopf(&mut x, sym::TEXT_NEU, true) {
+            self.text_neu(p, kopf);
+        }
+        if knopf(&mut x, sym::SCHNEIDEN, n > 0 || !p.text_clips.is_empty()) {
             self.teilen(p, kopf);
         }
         // Ton des gewaehlten Video-Clips abtrennen
@@ -496,12 +718,12 @@ impl Zeitleiste {
         }
     }
 
-    fn ton_clip_r(&self, c: &crate::projekt::TonClip) -> R {
-        let r = self.ton_r(c.spur);
+    fn frei_r(&self, c: &FreiClip, bild: bool) -> R {
+        let r = self.spur_r(bild, c.spur);
         R::neu(self.x(c.start), r.y, (c.dauer() as f32 * self.pps).max(3.0), r.h)
     }
 
-    fn ton_clip_zeichnen(&self, ui: &Ui, cr: R, c: &crate::projekt::TonClip, medien: &[MedienInfo], wellen: &Wellenform) {
+    fn ton_clip_zeichnen(&self, ui: &Ui, cr: R, c: &FreiClip, medien: &[MedienInfo], wellen: &Wellenform) {
         let g = ui.g;
         let farbe = if c.ton.stumm { Farbe::hex(0x2a2f37) } else { Farbe::hex(0x1e3550) };
         g.rund(cr, 6.0, farbe);
@@ -542,6 +764,49 @@ impl Zeitleiste {
         }
     }
 
+    fn text_clip_zeichnen(&self, ui: &Ui, cr: R, c: &TextClip) {
+        let g = ui.g;
+        g.rund(cr, 6.0, Farbe::hex(0x4a2d5e));
+        // Blenden andeuten
+        let dauer = c.dauer as f32;
+        for (b, links) in [(c.stil.einblenden as f32, true), (c.stil.ausblenden as f32, false)] {
+            if b > 0.0 && dauer > 0.0 {
+                let bw = (b / dauer * cr.w).min(cr.w);
+                let (a, z) = if links { ((cr.x, cr.unten()), (cr.x + bw, cr.y)) } else { ((cr.rechts() - bw, cr.y), (cr.rechts(), cr.unten())) };
+                g.linie(a, z, ui::WARN.alpha(0.9), 1.5);
+            }
+        }
+        if cr.w > 24.0 {
+            let zeile = c.text.lines().next().unwrap_or("");
+            let inhalt = if zeile.trim().is_empty() { "(leer)" } else { zeile };
+            let sicht_x = cr.x.max(self.koerper.x);
+            let r = R::neu(sicht_x + 8.0, cr.y, (cr.rechts() - sicht_x - 12.0).max(0.0), cr.h);
+            g.text(&format!("T  {inhalt}"), r, Stil::ui(11.0), ui::TEXT);
+        }
+        if self.auswahl == Some(c.id) {
+            g.rund_rahmen(cr, 6.0, ui::AKZENT, 2.0);
+            if cr.w > 3.0 * FANG {
+                for gx in [cr.x + 3.0, cr.rechts() - 6.0] {
+                    g.rund(R::neu(gx, cr.y + cr.h / 2.0 - 6.0, 3.0, 12.0), 1.5, ui::AKZENT);
+                }
+            }
+        } else if ui.ueber(cr) && self.ziehen.is_none() {
+            g.rund_rahmen(cr, 6.0, ui::LEISE.alpha(0.6), 1.0);
+        }
+    }
+
+    /// Neuen Text am Kopf anlegen und waehlen
+    pub fn text_neu(&mut self, p: &mut Projekt, kopf: f64) -> Option<u32> {
+        let stil = self.auswahl.and_then(|id| p.text_clip(id)).map_or(TextStil::default(), |c| c.stil);
+        let Some(id) = p.text_einfuegen(kopf, 0, "Text", stil) else {
+            self.text_voll = true;
+            return None;
+        };
+        self.text_angelegt = Some(id);
+        self.auswahl = Some(id);
+        Some(id)
+    }
+
     /// Ausgewaehlten Clip loeschen, Auswahl rueckt nach
     pub fn loeschen(&mut self, p: &mut Projekt, id: u32) {
         if let Some(i) = p.index(id) {
@@ -553,11 +818,17 @@ impl Zeitleiste {
         }
     }
 
-    /// S: gewaehlten Ton-Clip am Kopf teilen, sonst die Hauptspur
+    /// S: gewaehlten Ton- oder Bild-in-Bild-Clip am Kopf teilen, sonst die Hauptspur
     pub fn teilen(&mut self, p: &mut Projekt, kopf: f64) {
-        let ton = self.auswahl.and_then(|id| p.ton_clip(id).copied()).filter(|c| c.start < kopf && c.ende() > kopf);
-        let neu = match ton {
-            Some(c) => p.ton_teilen(c.id, kopf),
+        if let Some(t) = self.auswahl.and_then(|id| p.text_clip(id)).filter(|c| c.start < kopf && c.ende() > kopf).map(|c| c.id) {
+            if let Some(neu) = p.text_teilen(t, kopf) {
+                self.auswahl = Some(neu);
+            }
+            return;
+        }
+        let frei = self.auswahl.and_then(|id| p.frei_clip(id).map(|(c, _)| *c)).filter(|c| c.start < kopf && c.ende() > kopf);
+        let neu = match frei {
+            Some(c) => p.frei_teilen(c.id, kopf),
             None => p.teilen(kopf),
         };
         if neu.is_some() {

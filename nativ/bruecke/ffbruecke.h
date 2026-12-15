@@ -61,7 +61,7 @@ typedef struct VeQuellInfo {
     char decoder[32];
 } VeQuellInfo;
 
-/* Ein dekodiertes Bild, immer NV12 (8 Bit) oder P010 (10..16 Bit) im RAM. */
+/* Ein dekodiertes Bild, immer NV12 (8 Bit) oder P010 (10..16 Bit) im RAM, dazu ggf. Alpha. */
 typedef struct VeBild {
     int32_t format;           /* 0 = NV12, 1 = P010 */
     int32_t breite, hoehe;
@@ -71,6 +71,10 @@ typedef struct VeBild {
     double pts, dauer;
     int32_t matrix, bereich, transfer, primaer;
     void *intern;
+    /* Alpha (nur Quellen mit Transparenz, z. B. PNG-Logos): 8 Bit, volle Aufloesung, sonst NULL */
+    const uint8_t *alpha;
+    int32_t alpha_zeile;
+    void *intern_alpha;
 } VeBild;
 
 /* Dekodierter Ton: 48 kHz, float, Stereo verschraenkt. */
@@ -104,6 +108,7 @@ void ve_audio_zuruecksetzen(VeQuelle *q);
 void ve_ton_frei(VeTon *t);
 /* Bildstrom abschalten (Ton-Clips, Wellenform). Nur vor dem ersten Lesen aufrufen. */
 void ve_quelle_nur_ton(VeQuelle *q);
+void ve_quelle_nur_bild(VeQuelle *q);
 
 /* Tempo (Stufe 4b): atempo-Kette wie im Export, z. B. "atempo=0.5,atempo=0.75".
  * Ein- und Ausgang 48 kHz float Stereo. Nur von einem Faden benutzen. */

@@ -122,10 +122,19 @@ struct Suche {
 
 // ---------------------------------------------------------------- Geteilt
 
+/// Welche Stroeme ein Dekodierer liest
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Strom {
+    Beide,
+    /// Ton-Clips: Bildstrom wird gar nicht gelesen
+    NurTon,
+    /// Bild-in-Bild (Stufe 5): Tonstrom wird gar nicht gelesen
+    NurBild,
+}
+
 pub struct DekGeteilt {
     pfad: PathBuf,
-    /// Nur Ton lesen (Ton-Clips): Bildstrom wird gar nicht gelesen
-    nur_ton: bool,
+    strom: Strom,
     /// Tempo (Stufe 4b): Ton wird mit atempo gestreckt/gestaucht
     tempo: f64,
     quelle: OnceLock<Quelle>,
@@ -194,11 +203,11 @@ pub struct Dekodierer {
 
 impl Dekodierer {
     /// Oeffnet die Datei im Hintergrund und sucht bildgenau auf `ziel`.
-    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, nur_ton: bool, tempo: f64, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
+    pub fn neu(pfad: PathBuf, dauer: f64, ziel: f64, strom: Strom, tempo: f64, weck: Weck, z: Arc<Zaehler>) -> Dekodierer {
         let ziel = ziel.clamp(0.0, (dauer - 0.001).max(0.0));
         let g = Arc::new(DekGeteilt {
             pfad,
-            nur_ton,
+            strom,
             tempo,
             quelle: OnceLock::new(),
             info: OnceLock::new(),
@@ -234,6 +243,21 @@ impl Dekodierer {
     pub fn ziel(&self) -> (f64, bool) {
         let s = sperren(&self.g.suche);
         (s.ziel, s.genau)
+    }
+
+    /// Steht der Dekodierer noch (bildgenau) auf `q`, d. h. wurde seit der letzten
+    /// Suche dorthin nichts verbraucht? Dann ist eine neue Suche unnoetig. Das
+    /// letzte Suchziel allein reicht nicht: ein Clip, der gespielt hat, steht weiter.
+    pub fn steht_auf(&self, q: f64) -> bool {
+        let (ziel, genau) = self.ziel();
+        if !genau || (ziel - q.clamp(0.0, (self.dauer - 0.001).max(0.0))).abs() > 1e-9 {
+            return false;
+        }
+        if self.g.strom == Strom::NurTon {
+            (sperren(&self.g.ton).pts - ziel).abs() < 0.002
+        } else {
+            sperren(&self.g.bilder).v.front().is_none_or(|f| f.pts <= ziel + 1e-3)
+        }
     }
 
     pub fn suchen(&self, ziel: f64, genau: bool) {
@@ -280,11 +304,13 @@ impl Drop for Dekodierer {
 fn leser(g: Arc<DekGeteilt>) {
     // Erst mit GPU-Dekodierung, notfalls ohne
     // Nur Ton: kein GPU-Geraet noetig
-    let hw = if g.nur_ton { 0 } else { 2 };
+    let hw = if g.strom == Strom::NurTon { 0 } else { 2 };
     match Quelle::oeffnen(&g.pfad, hw).or_else(|_| Quelle::oeffnen(&g.pfad, 0)) {
         Ok((q, i)) => {
-            if g.nur_ton {
-                q.nur_ton();
+            match g.strom {
+                Strom::NurTon => q.nur_ton(),
+                Strom::NurBild => q.nur_bild(),
+                Strom::Beide => {}
             }
             let _ = g.info.set(i);
             let _ = g.quelle.set(q);
@@ -299,7 +325,7 @@ fn leser(g: Arc<DekGeteilt>) {
     }
     (g.weck)();
     let Some(info) = g.info() else { return };
-    let (hat_video, hat_audio) = (info.hat_video && !g.nur_ton, info.hat_audio);
+    let (hat_video, hat_audio) = (info.hat_video && g.strom != Strom::NurTon, info.hat_audio && g.strom != Strom::NurBild);
     let mut serie = 0u64;
     let mut ende = false;
     while !g.stopp.load(Acquire) {
@@ -375,7 +401,7 @@ impl Dekoderlauf {
 }
 
 fn bild_dekoder(g: Arc<DekGeteilt>) {
-    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_video) || g.nur_ton {
+    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_video) || g.strom == Strom::NurTon {
         return;
     }
     let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };
@@ -478,7 +504,7 @@ fn bild_ablegen(g: &DekGeteilt, serie: u64, b: RingBild) -> bool {
 }
 
 fn ton_dekoder(g: Arc<DekGeteilt>) {
-    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_audio) {
+    if !g.auf_quelle_warten() || !g.info().is_some_and(|i| i.hat_audio) || g.strom == Strom::NurBild {
         return;
     }
     let mut lauf = Dekoderlauf { serie: 0, suche: Suche { serie: 0, ziel: 0.0, genau: true } };

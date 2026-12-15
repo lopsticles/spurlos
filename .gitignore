@@ -15,3 +15,5 @@ nativ/target/
 nativ/target-mess/
 nativ/crates/
 nativ/ffmpeg/
+# Lokale Einstellungen von Claude Code
+.claude/

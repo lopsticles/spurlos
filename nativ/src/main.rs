@@ -19,6 +19,8 @@ mod exportdialog;
 mod filmstreifen;
 mod pfade;
 mod projekt;
+mod projektdatei;
+mod projektdialog;
 mod zeitleiste;
 mod player;
 mod ton;
@@ -45,6 +47,8 @@ use grafik::{Grafik, R};
 use ui::{Eingabe, Taste};
 
 const WM_WECKEN: u32 = WM_APP + 1;
+/// Die App hat nach der Frage "Änderungen speichern?" das Beenden freigegeben
+const WM_BEENDEN: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Fenster {
@@ -55,6 +59,8 @@ struct Fenster {
     dpi: f32,
     groesse: (u32, u32),
     maus_verfolgt: bool,
+    /// Zuletzt gesetzter Fenstertitel
+    titel: String,
 }
 
 thread_local! {
@@ -110,6 +116,19 @@ impl Fenster {
             }
         }
         self.eingabe.einmalige_zuruecksetzen();
+        // Fenstertitel: Projektname, * = ungespeichert
+        let titel = self.app.titel();
+        if titel != self.titel {
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, &windows::core::HSTRING::from(titel.as_str()));
+            }
+            self.titel = titel;
+        }
+        if std::mem::take(&mut self.app.beenden) {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_BEENDEN, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     fn maus(&mut self, lparam: LPARAM) {
@@ -300,6 +319,25 @@ extern "system" fn fensterproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 ereignis(hwnd, |_| {});
                 LRESULT(0)
             }
+            WM_CLOSE => {
+                // Ungespeicherte Aenderungen: erst fragen (die App setzt dann `beenden`)
+                let darf = mit_fenster(|z| {
+                    let d = z.app.schliessen_anfragen();
+                    z.bild();
+                    d
+                })
+                .unwrap_or(true);
+                if darf {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_BEENDEN => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -356,7 +394,7 @@ fn main() -> Result<()> {
         let weck: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = PostMessageW(Some(HWND(hwnd_wert as *mut _)), WM_WECKEN, WPARAM(0), LPARAM(0));
         });
-        let mut app = App::neu(weck, ff::versionen(), pfade.ffmpeg.clone());
+        let mut app = App::neu(weck, ff::versionen(), pfade.ffmpeg.clone(), pfade.daten.clone());
         test_haken(&mut app);
 
         let echte_dpi = GetDpiForWindow(hwnd) as f32;
@@ -369,6 +407,7 @@ fn main() -> Result<()> {
                 dpi: echte_dpi,
                 groesse: (0, 0),
                 maus_verfolgt: false,
+                titel: String::new(),
             })
         });
 
@@ -408,6 +447,18 @@ fn test_haken(app: &mut App) {
         }
         if let Ok(ordner) = std::env::var("VIDEOEDITOR_TESTDATEIWAHL") {
             app.dateiwahl_oeffnen_in(PathBuf::from(ordner));
+        }
+        // Automatische Sicherung: in Tests aus (keine Wiederherstellen-Frage), ausser
+        // VIDEOEDITOR_TESTSICHERUNG = Takt in Sekunden
+        let test = std::env::vars().any(|(k, _)| k.starts_with("VIDEOEDITOR_TEST"));
+        match std::env::var("VIDEOEDITOR_TESTSICHERUNG").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(s) => app.test_sicherung(Some(std::time::Duration::from_secs_f64(s))),
+            None if test => app.test_sicherung(None),
+            None => {}
+        }
+        // Projektdatei beim Start oeffnen
+        if let Ok(p) = std::env::var("VIDEOEDITOR_TESTPROJEKT") {
+            app.datei_oeffnen(PathBuf::from(p));
         }
     }
     let _ = app;

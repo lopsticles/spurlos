@@ -178,6 +178,10 @@ pub struct VeBild {
     pub transfer: i32,
     pub primaer: i32,
     intern: *mut c_void,
+    /// Alpha-Ebene (8 Bit, volle Aufloesung) oder null
+    pub alpha: *const u8,
+    pub alpha_zeile: i32,
+    intern_alpha: *mut c_void,
 }
 
 #[repr(C)]
@@ -205,6 +209,7 @@ extern "C" {
     fn ve_audio_zuruecksetzen(q: *mut VeQuelleRoh);
     fn ve_ton_frei(t: *mut VeTon);
     fn ve_quelle_nur_ton(q: *mut VeQuelleRoh);
+    fn ve_quelle_nur_bild(q: *mut VeQuelleRoh);
 }
 
 /// Zeit unbekannt (Bruecke liefert dann -1e9)
@@ -260,6 +265,13 @@ impl Bild {
         let h = if i == 0 { self.hoehe } else { (self.hoehe + 1) / 2 };
         unsafe { std::slice::from_raw_parts(self.ebene[i], (self.zeile[i].max(0) * h.max(0)) as usize) }
     }
+    /// Alpha-Ebene, falls die Quelle Transparenz hat
+    pub fn alpha(&self) -> Option<&[u8]> {
+        if self.alpha.is_null() || self.alpha_zeile <= 0 {
+            return None;
+        }
+        unsafe { Some(std::slice::from_raw_parts(self.alpha, (self.alpha_zeile * self.hoehe.max(0)) as usize)) }
+    }
 }
 
 pub enum Gelesen {
@@ -310,6 +322,11 @@ impl Quelle {
     /// Bildstrom abschalten (nur Ton lesen). Vor dem ersten `lesen` aufrufen.
     pub fn nur_ton(&self) {
         unsafe { ve_quelle_nur_ton(self.0) }
+    }
+
+    /// Tonstrom abschalten (nur Bild lesen, Bild-in-Bild). Vor dem ersten `lesen` aufrufen.
+    pub fn nur_bild(&self) {
+        unsafe { ve_quelle_nur_bild(self.0) }
     }
 
     // --- Leser-Faden

@@ -11,20 +11,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dateiwahl::{Dateiwahl, Ergebnis};
-use crate::export::{ExportClip, ExportTonClip};
+use crate::export::{ExportClip, ExportTonClip, ExportUeberClip};
 use crate::exportdialog::{DialogErgebnis, ExportDialog, ExportKontext};
 use crate::filmstreifen::Filmstreifen;
 use crate::wellenform::Wellenform;
 use crate::grafik::{Farbe, Grafik, Stil, R};
 use crate::medien::{self, Art, Bibliothek, MedienInfo};
-use crate::player::{Player, Segment, TonAbschnitt};
-use crate::projekt::{BildEinst, TonEinst, ZUSCHNITT_MAX};
+use crate::player::{Player, Segment, TonAbschnitt, UeberAbschnitt};
+use crate::projekt::{BildEinst, FreiClip, Lage, TonEinst, UeArt, Uebergang, BILDSPUREN_MAX, GROESSE_MAX, GROESSE_MIN, ZUSCHNITT_MAX};
 use crate::projekt::Projekt;
 use crate::ui::{self, sym, KnopfArt, ReglerPhase, Taste, Ui};
 use crate::zeitleiste::{Aktion, Kontext, Zeitleiste};
 
+mod projekte;
+mod texte;
+mod uebergaenge;
+
 pub enum Nachricht {
-    Fertig(PathBuf, Result<MedienInfo, String>),
+    Fertig(PathBuf, u32, Result<MedienInfo, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +65,7 @@ pub struct App {
     dateiwahl: Option<Dateiwahl>,
     letzter_ordner: Option<PathBuf>,
     /// Import: wartende und laufende Dateien
-    offen: Vec<PathBuf>,
+    offen: Vec<(PathBuf, u32)>,
     sender: Sender<Nachricht>,
     empfaenger: Receiver<Nachricht>,
     fehler: Vec<String>,
@@ -91,6 +95,13 @@ pub struct App {
     tempo_passt_nicht: Option<u32>,
     fokus: Bereich,
     medien_ziehen: Option<MedienZiehen>,
+    /// Bild-in-Bild wird im Vorschaubild gezogen (Lage)
+    vorschau_zug: Option<VorschauZug>,
+    /// Text im Vorschaubild ziehen bzw. gerade eingetippter Text (Stufe 6b)
+    text_zug: Option<texte::TextZug>,
+    text_eingabe: Option<u32>,
+    /// Der Text ist noch der Platzhalter: das erste Zeichen ersetzt ihn
+    text_platzhalter: bool,
     /// Stand der Toneinstellungen, die der Player schon hat
     ton_version: u64,
     bild_version: u64,
@@ -114,12 +125,17 @@ pub struct App {
     pub test_timeline: bool,
     test_timeline_fertig: bool,
     test_gemeldet: bool,
+    /// Projekte speichern/oeffnen, automatische Sicherung (Stufe 6)
+    pv: projekte::Verwaltung,
+    /// Fenster darf jetzt zu (nach der Frage nach ungespeicherten Aenderungen)
+    pub beenden: bool,
 }
 
 impl App {
-    pub fn neu(weck: Arc<dyn Fn() + Send + Sync>, ffmpeg_version: String, ffmpeg: Option<PathBuf>) -> App {
+    pub fn neu(weck: Arc<dyn Fn() + Send + Sync>, ffmpeg_version: String, ffmpeg: Option<PathBuf>, daten: PathBuf) -> App {
         let (sender, empfaenger) = channel();
-        App {
+        let pv = projekte::Verwaltung::neu(daten, weck.clone());
+        let mut app = App {
             bib: Bibliothek::default(),
             auswahl: None,
             dateiwahl: None,
@@ -146,6 +162,10 @@ impl App {
             tempo_passt_nicht: None,
             fokus: Bereich::Medien,
             medien_ziehen: None,
+            vorschau_zug: None,
+            text_zug: None,
+            text_eingabe: None,
+            text_platzhalter: false,
             trim: None,
             ton_version: 0,
             bild_version: 0,
@@ -160,7 +180,17 @@ impl App {
             test_timeline: false,
             test_timeline_fertig: false,
             test_gemeldet: false,
-        }
+            pv,
+            beenden: false,
+        };
+        app.projekt_start();
+        app
+    }
+
+    /// Nur Tests: automatische Sicherung aus (None) oder mit eigenem Takt
+    #[allow(dead_code)]
+    pub fn test_sicherung(&mut self, takt: Option<std::time::Duration>) {
+        self.pv.test_einstellen(takt);
     }
 
     pub fn dateiwahl_oeffnen(&mut self) {
@@ -193,22 +223,26 @@ impl App {
         }
         self.fehler.clear();
         for p in liste {
-            if self.bib.enthaelt(&p) || self.offen.contains(&p) {
+            if self.bib.enthaelt(&p) || self.offen.iter().any(|o| o.0 == p) {
                 continue;
             }
-            self.offen.push(p.clone());
             let id = self.bib.neue_id();
-            let s = self.sender.clone();
-            let weck = self.weck.clone();
-            // Analyse liest nur Kopfdaten (kurz) - ein Faden je Datei.
-            std::thread::spawn(move || {
-                let erg = medien::analysieren(&p, id).map_err(|e| {
-                    format!("{}: {e}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
-                });
-                let _ = s.send(Nachricht::Fertig(p, erg));
-                weck();
-            });
+            self.analysieren(p, id);
         }
+    }
+
+    /// Kopfdaten einer Datei im Hintergrund lesen (kurz) - ein Faden je Datei.
+    fn analysieren(&mut self, p: PathBuf, id: u32) {
+        self.offen.push((p.clone(), id));
+        let s = self.sender.clone();
+        let weck = self.weck.clone();
+        std::thread::spawn(move || {
+            let erg = medien::analysieren(&p, id).map_err(|e| {
+                format!("{}: {e}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+            });
+            let _ = s.send(Nachricht::Fertig(p, id, erg));
+            weck();
+        });
     }
 
     /// Ergebnisse aus dem Hintergrund uebernehmen. true = etwas hat sich geaendert.
@@ -216,15 +250,17 @@ impl App {
         let mut neu = false;
         while let Ok(n) = self.empfaenger.try_recv() {
             match n {
-                Nachricht::Fertig(pfad, Ok(m)) => {
-                    self.offen.retain(|p| *p != pfad);
+                // Inzwischen verworfen (neues Projekt geoeffnet): nicht mehr uebernehmen
+                Nachricht::Fertig(pfad, id, _) if !self.offen.contains(&(pfad.clone(), id)) => {}
+                Nachricht::Fertig(pfad, id, Ok(m)) => {
+                    self.offen.retain(|o| *o != (pfad.clone(), id));
                     self.film.anfordern(&m);
                     self.wellen.anfordern(&m);
                     self.bib.medien.push(m);
                     self.bib.medien.sort_by_key(|m| m.id);
                 }
-                Nachricht::Fertig(pfad, Err(e)) => {
-                    self.offen.retain(|p| *p != pfad);
+                Nachricht::Fertig(pfad, id, Err(e)) => {
+                    self.offen.retain(|o| *o != (pfad.clone(), id));
                     self.fehler.push(e);
                 }
             }
@@ -235,8 +271,22 @@ impl App {
         }
         if self.test_timeline && !self.test_timeline_fertig && self.offen.is_empty() && !self.bib.medien.is_empty() {
             self.test_timeline_fertig = true;
+            // Test: Bild-in-Bild "start,x,y,groesse,deckkraft;..." - je Angabe kommt eines der
+            // letzten Medien (kein Ton) auf eine Bild-in-Bild-Spur statt auf die Hauptspur
+            let ueber_test: Vec<Vec<f32>> = std::env::var("VIDEOEDITOR_TESTUEBER")
+                .map(|t| t.split(';').map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).filter(|w: &Vec<f32>| w.len() == 5).collect())
+                .unwrap_or_default();
+            let bildmedien: Vec<u32> = self.bib.medien.iter().filter(|m| m.art != Art::Audio).map(|m| m.id).collect();
+            let ab = bildmedien.len().saturating_sub(ueber_test.len()).max(1);
+            let ueber_ids: Vec<u32> = bildmedien[ab.min(bildmedien.len())..].to_vec();
             for m in self.bib.medien.clone() {
-                if m.art == Art::Audio {
+                if let Some(j) = ueber_ids.iter().position(|&id| id == m.id) {
+                    let w = &ueber_test[j];
+                    if let Some(id) = self.projekt.ueber_einfuegen(&m, w[0] as f64, j) {
+                        self.projekt.lage_setzen(id, Lage { x: w[1], y: w[2], groesse: w[3], deckkraft: w[4] });
+                        self.zl.auswahl = Some(id);
+                    }
+                } else if m.art == Art::Audio {
                     // Test: Musik ab 1 s auf die erste freie Tonspur
                     self.projekt.ton_einfuegen(&m, 1.0, 0);
                 } else {
@@ -276,16 +326,43 @@ impl App {
                     self.projekt.teilen(start + c.dauer() * j as f64 / teile as f64);
                 }
             }
+            // Test: Uebergang an allen Schnitten, "art,dauer" (art = Nummer, 1 = Ueberblenden)
+            // oder je Schnitt "art,dauer;art,dauer;…"
+            if let Ok(t) = std::env::var("VIDEOEDITOR_TESTUEBERGANG") {
+                let liste: Vec<Uebergang> = t
+                    .split(';')
+                    .filter_map(|x| {
+                        let (a, d) = x.split_once(',')?;
+                        Some(Uebergang { art: UeArt::aus_nummer(a.trim().parse().ok()?), dauer: d.trim().parse().ok()? })
+                    })
+                    .collect();
+                let ids: Vec<u32> = self.projekt.clips.iter().skip(1).map(|c| c.id).collect();
+                for (j, id) in ids.into_iter().enumerate() {
+                    if let Some(u) = liste.get(j).or(liste.last().filter(|_| liste.len() == 1)) {
+                        self.projekt.uebergang_setzen(id, *u);
+                    }
+                }
+            }
+            // Test: Kopf an diese Stelle (Sekunden)
+            if let Some(k) = std::env::var("VIDEOEDITOR_TESTKOPF").ok().and_then(|v| v.parse::<f64>().ok()) {
+                self.kopf = k;
+            }
             self.modus = Modus::Timeline;
+            // Test: Projekt hierhin speichern
+            if let Ok(z) = std::env::var("VIDEOEDITOR_TESTSPEICHERN") {
+                let ok = self.in_datei(std::path::Path::new(&z));
+                eprintln!("TEST-GESPEICHERT {ok}");
+            }
         }
         if let (Some(ziel), false) = (self.test_export.clone(), self.projekt.clips.is_empty() || !self.offen.is_empty()) {
             self.test_export = None;
             self.export_oeffnen();
             if let Some(mut d) = self.export_dialog.take() {
-                d.sofort_starten(&self.export_kontext(), ziel);
+                d.sofort_starten(ziel);
                 self.export_dialog = Some(d);
             }
         }
+        self.projekt_pflegen();
         neu
     }
 
@@ -312,7 +389,21 @@ impl App {
             start,
             drehung: m.video.as_ref().map_or(0, |v| v.drehung),
             standbild: m.art == Art::Bild,
+            uebergang: (UeArt::Keiner, 0.0),
         }
+    }
+
+    /// Ton fuer den Player: Clips der Tonspuren, dann der Ton der Bild-in-Bild-Videos.
+    /// Player-Aufbau und Lautstaerke-Regler nehmen beide diese Reihenfolge.
+    fn ton_quellen(&self) -> Vec<(&MedienInfo, FreiClip)> {
+        let ton = self.projekt.ton_clips.iter().filter_map(|c| Some((self.medium(c.medien_id)?, *c)));
+        let ueber = self.ueber_quellen().into_iter().filter(|(m, _)| m.art == Art::Video && m.audio.is_some());
+        ton.chain(ueber).collect()
+    }
+
+    /// Bild-in-Bild-Clips mit ihrem Medium (Reihenfolge wie im Projekt)
+    fn ueber_quellen(&self) -> Vec<(&MedienInfo, FreiClip)> {
+        self.projekt.ueber_clips.iter().filter_map(|c| Some((self.medium(c.medien_id)?, *c))).collect()
     }
 
     /// Was soll der Player gerade zeigen?
@@ -346,6 +437,8 @@ impl App {
             if !gleich_art {
                 g.video_leeren();
             }
+            // Bild-in-Bild-Ebenen ebenso stehen lassen, bis der neue Player sie fuellt
+            let alt_sichtbar = self.player.as_ref().filter(|_| gleich_art).map(|p| p.sichtbar.clone());
             self.player = None;
             self.scrub = None;
             self.belegung = soll;
@@ -354,30 +447,37 @@ impl App {
                 Some(Belegung::Quelle(id)) | Some(Belegung::Trim(id)) => self.medium(id).map(|m| {
                     let seg = Self::segment_fuer(m, 0.0, m.dauer.max(0.04), 0.0, TonEinst::default(), BildEinst::default(), 1.0);
                     let t = if let Some((_, q)) = self.trim { q } else { 0.0 };
-                    Player::neu(vec![seg], Vec::new(), t, self.weck.clone())
+                    Player::neu(vec![seg], Vec::new(), Vec::new(), 0, 0.0, t, self.weck.clone())
                 }),
                 Some(Belegung::Timeline(_)) => {
                     let mut segs = Vec::new();
-                    let mut start = 0.0;
-                    for c in &self.projekt.clips {
+                    for (i, c) in self.projekt.clips.iter().enumerate() {
                         if let Some(m) = self.medium(c.medien_id) {
-                            segs.push(Self::segment_fuer(m, c.ein, c.aus, start, c.ton, c.bild, c.tempo));
+                            let mut seg = Self::segment_fuer(m, c.ein, c.aus, self.projekt.start(i), c.ton, c.bild, c.tempo);
+                            seg.uebergang = (c.uebergang.art, self.projekt.ueberlappung(i));
+                            segs.push(seg);
                         }
-                        start += c.dauer();
                     }
-                    self.kopf = self.kopf.min(start);
+                    let start = self.projekt.haupt_dauer();
+                    // Laenge = laengste Spur (Ton- und Bild-in-Bild-Clips koennen weiter reichen)
+                    self.kopf = self.kopf.min(self.projekt.dauer().max(start));
                     let tonclips = self
-                        .projekt
-                        .ton_clips
-                        .iter()
-                        .filter_map(|c| {
-                            let m = self.medium(c.medien_id)?;
-                            Some(TonAbschnitt { pfad: m.pfad.clone(), quell_dauer: m.dauer, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton, tempo: c.tempo })
-                        })
+                        .ton_quellen()
+                        .into_iter()
+                        .map(|(m, c)| TonAbschnitt { pfad: m.pfad.clone(), quell_dauer: m.dauer, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton, tempo: c.tempo })
+                        .collect();
+                    let ueber = self
+                        .ueber_quellen()
+                        .into_iter()
+                        .map(|(m, c)| UeberAbschnitt { seg: Self::segment_fuer(m, c.ein, c.aus, c.start, c.ton, c.bild, c.tempo), spur: c.spur, id: c.id })
                         .collect();
                     self.bild_version = self.projekt.bild_version;
                     self.ton_version = self.projekt.ton_version;
-                    Some(Player::neu(segs, tonclips, self.kopf, self.weck.clone()))
+                    let mut p = Player::neu(segs, tonclips, ueber, BILDSPUREN_MAX, self.projekt.dauer(), self.kopf, self.weck.clone());
+                    if let Some(s) = alt_sichtbar.filter(|s| s.len() == p.sichtbar.len()) {
+                        p.sichtbar = s;
+                    }
+                    Some(p)
                 }
                 None => None,
             };
@@ -395,17 +495,18 @@ impl App {
                 let medien = &self.bib.medien;
                 let da = |id: u32| medien.iter().any(|m| m.id == id);
                 let a = self.projekt.clips.iter().filter(|c| da(c.medien_id)).map(|c| c.ton).collect();
-                let b = self.projekt.ton_clips.iter().filter(|c| da(c.medien_id)).map(|c| c.ton).collect();
+                let b = self.ton_quellen().into_iter().map(|(_, c)| c.ton).collect();
                 p.ton_setzen(a, b);
             }
         }
         // Bildeinstellungen geaendert (Regler): live, angezeigtes Bild wird neu umgerechnet
         if matches!(self.belegung, Some(Belegung::Timeline(_))) && self.bild_version != self.projekt.bild_version {
             self.bild_version = self.projekt.bild_version;
+            let medien = &self.bib.medien;
+            let b = self.projekt.clips.iter().filter(|c| medien.iter().any(|m| m.id == c.medien_id)).map(|c| c.bild).collect();
+            let u = self.ueber_quellen().into_iter().map(|(_, c)| c.bild).collect();
             if let Some(p) = &mut self.player {
-                let medien = &self.bib.medien;
-                let b = self.projekt.clips.iter().filter(|c| medien.iter().any(|m| m.id == c.medien_id)).map(|c| c.bild).collect();
-                p.bild_setzen(b);
+                p.bild_setzen(b, u);
             }
         }
         // Trimmen: Bild an der Schnittkante
@@ -417,8 +518,8 @@ impl App {
         self.braucht_bilder = false;
         if let Some(p) = &mut self.player {
             let toleranz = 0.5 / g.bildrate();
-            self.braucht_bilder = p.bild_waehlen(toleranz, |b, drehung, einst| {
-                g.video_hochladen(b, drehung, einst);
+            self.braucht_bilder = p.bild_waehlen(toleranz, |ebene, b, drehung, einst| {
+                g.video_hochladen(ebene, b, drehung, einst);
             });
             if matches!(self.belegung, Some(Belegung::Timeline(_))) && self.kopf_scrub.is_none() {
                 self.kopf = p.position();
@@ -441,7 +542,7 @@ impl App {
     pub fn zeichnen(&mut self, g: &Grafik, e: &crate::ui::Eingabe, fenster: R) {
         self.player_pflegen(g);
         g.beginnen(ui::HINTERGRUND);
-        let ui = Ui { g, e, gesperrt: self.dateiwahl.is_some() || self.export_dialog.is_some() };
+        let ui = Ui { g, e, gesperrt: self.dateiwahl.is_some() || self.export_dialog.is_some() || self.pv.dialog_offen() };
 
         let (kopf, rest) = fenster.oben_ab(44.0);
         let (zeitleiste, mitte) = rest.unten_ab(self.zl.hoehe(&self.projekt).min(rest.h * 0.55));
@@ -459,10 +560,12 @@ impl App {
         g.linie((eigen.x + 0.5, mitte.y), (eigen.x + 0.5, mitte.unten()), ui::RAND, 1.0);
         g.linie((fenster.x, zeitleiste.y + 0.5), (fenster.rechts(), zeitleiste.y + 0.5), ui::RAND, 1.0);
 
-        if let Some(t) = ui.taste() {
+        self.text_eingabe_pruefen();
+        // Waehrend ein Text eingetippt wird, gehen Tasten an das Textfeld
+        if let Some(t) = ui.taste().filter(|_| self.text_eingabe.is_none()) {
             self.taste(t, e);
         }
-        if self.player.as_ref().is_some_and(|p| p.laeuft()) || self.zl.zieht() || self.medien_ziehen.is_some() {
+        if self.player.as_ref().is_some_and(|p| p.laeuft()) || self.zl.zieht() || self.medien_ziehen.is_some() || self.vorschau_zug.is_some() || self.text_zug.is_some() {
             self.braucht_bilder = true;
         }
 
@@ -476,6 +579,7 @@ impl App {
                     self.letzter_ordner = dw.ordner().map(|p| p.to_path_buf());
                     self.importieren(v);
                 }
+                Ergebnis::Projekt(p) => self.datei_oeffnen(p),
                 Ergebnis::Ordner(_) => {}
             }
         }
@@ -488,7 +592,7 @@ impl App {
             match d.zeichnen(&ui2, fenster, &k, |p| bib.ist_quelle(p)) {
                 DialogErgebnis::Offen => {
                     self.braucht_bilder |= d.laeuft();
-                    if let (Some((phase, sicher)), true, false) = (d.ergebnis(), self.test_timeline, self.test_gemeldet) {
+                    if let (Some((phase, sicher)), true, false) = (d.ergebnis(), self.test_timeline || cfg!(debug_assertions) && std::env::var_os("VIDEOEDITOR_TESTPROJEKT").is_some(), self.test_gemeldet) {
                         self.test_gemeldet = true;
                         eprintln!("TEST-EXPORT {phase:?} sicher={sicher}");
                     }
@@ -497,6 +601,9 @@ impl App {
                 DialogErgebnis::Schliessen => self.export_ordner = Some(d.ordner().to_path_buf()),
             }
         }
+
+        // Projekt speichern / Fragen obenauf
+        self.projekt_dialoge(g, e, fenster);
     }
 
     /// Timeline-Clips mit ihren Medien fuer den Export
@@ -507,9 +614,11 @@ impl App {
                 .projekt
                 .clips
                 .iter()
-                .filter_map(|c| {
+                .enumerate()
+                .filter_map(|(i, c)| {
                     let info = medien.iter().find(|m| m.id == c.medien_id)?.clone();
-                    Some(ExportClip { info, ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo })
+                    let uebergang = Uebergang { art: c.uebergang.art, dauer: self.projekt.ueberlappung(i) };
+                    Some(ExportClip { info, ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, uebergang })
                 })
                 .collect(),
             ton_clips: self
@@ -521,6 +630,22 @@ impl App {
                     Some(ExportTonClip { info, ein: c.ein, aus: c.aus, start: c.start, ton: c.ton, tempo: c.tempo })
                 })
                 .collect(),
+            ueber_clips: self
+                .ueber_quellen()
+                .into_iter()
+                .map(|(m, c)| ExportUeberClip {
+                    info: m.clone(),
+                    ein: c.ein,
+                    aus: c.aus,
+                    start: c.start,
+                    spur: c.spur,
+                    ton: c.ton,
+                    bild: c.bild,
+                    tempo: c.tempo,
+                    lage: c.lage,
+                })
+                .collect(),
+            text_clips: self.projekt.text_clips.clone(),
             aufloesung: self.projekt.aufloesung(medien),
             fps: self.projekt.fps(medien),
             ffmpeg: self.ffmpeg.as_deref(),
@@ -538,6 +663,9 @@ impl App {
 
     fn taste(&mut self, t: Taste, e: &crate::ui::Eingabe) {
         match t {
+            Taste::Buchstabe('S') if e.strg => return self.projekt_speichern(e.umschalt, projekte::Danach::Nichts),
+            Taste::Buchstabe('O') if e.strg => return self.projekt_oeffnen(),
+            Taste::Buchstabe('N') if e.strg => return self.projekt_neu(),
             Taste::Buchstabe('I') if e.strg => return self.dateiwahl_oeffnen(),
             Taste::Buchstabe('E') if e.strg => return self.export_oeffnen(),
             Taste::Buchstabe('Z') if e.strg && !e.umschalt => return self.projekt.rueckgaengig(),
@@ -548,6 +676,9 @@ impl App {
             Taste::Plus => return self.zl.zoomen(self.zl.pps * 1.5, None, self.kopf),
             Taste::Minus => return self.zl.zoomen(self.zl.pps / 1.5, None, self.kopf),
             Taste::Entf | Taste::Zurueck => {
+                if let (Bereich::Timeline, Some(id)) = (self.fokus, self.zl.ue_auswahl) {
+                    return self.uebergang_entfernen(id);
+                }
                 match (self.fokus, self.zl.auswahl) {
                     (Bereich::Timeline, Some(id)) => self.zl.loeschen(&mut self.projekt, id),
                     (Bereich::Medien, _) if t == Taste::Entf => self.auswahl_entfernen(),
@@ -646,6 +777,17 @@ impl App {
         }
     }
 
+    /// Video oder Foto auf eine Bild-in-Bild-Spur legen (Stufe 5)
+    fn auf_ueberspur(&mut self, id: u32, t: f64, spur: usize) {
+        let Some(m) = self.medium(id).cloned() else { return };
+        if let Some(neu) = self.projekt.ueber_einfuegen(&m, t, spur) {
+            self.zl.auswahl = Some(neu);
+            self.modus = Modus::Timeline;
+            self.fokus = Bereich::Timeline;
+            self.reiter = Reiter::Lage;
+        }
+    }
+
     fn kopf(&mut self, ui: &Ui, r: R) {
         let g = ui.g;
         g.flaeche(r, ui::PANEL);
@@ -658,12 +800,34 @@ impl App {
         if ui.knopf(imp, Some(sym::PLUS), "Importieren", KnopfArt::Normal, true) {
             self.dateiwahl_oeffnen();
         }
+        // Projekt: Neu, Oeffnen, Speichern
+        let frei = !self.pv.laedt();
+        let mut rest = R::neu(rest.x + 16.0, rest.y, rest.w - 16.0, rest.h);
+        for (symbol, text, tipp) in [(sym::NEU, "Neu", 0), (sym::OEFFNEN, "Öffnen", 1), (sym::SPEICHERN, "Speichern", 2)] {
+            let bw = ui.knopf_breite(true, text);
+            let (k, r2) = rest.links_ab(bw);
+            if ui.knopf(k, Some(symbol), text, KnopfArt::Flach, frei) {
+                match tipp {
+                    0 => self.projekt_neu(),
+                    1 => self.projekt_oeffnen(),
+                    _ => self.projekt_speichern(false, projekte::Danach::Nichts),
+                }
+            }
+            rest = R::neu(r2.x + 4.0, r2.y, r2.w - 4.0, r2.h);
+        }
+        // Projektname, * = ungespeicherte Aenderungen
+        let name = format!("{}{}", self.pv.name(), if self.pv.geaendert { " *" } else { "" });
+        let nw = 220.0f32.min(rest.w * 0.4);
+        let (name_r, rest) = rest.links_ab(nw);
+        g.text(&name, R::neu(name_r.x + 10.0, name_r.y, name_r.w - 10.0, name_r.h), Stil::ui(12.5), ui::LEISE);
         let bw = ui.knopf_breite(true, "Exportieren");
         let (exp, rest) = rest.rechts_ab(bw);
         if ui.knopf(exp, Some(sym::EXPORT), "Exportieren", KnopfArt::Primaer, !self.projekt.clips.is_empty()) {
             self.export_oeffnen();
         }
-        let status = if !self.offen.is_empty() {
+        let status = if let Some((m, fehler)) = self.pv.meldung().filter(|_| self.offen.is_empty()) {
+            (m.to_string(), if fehler { ui::WARN } else { ui::LEISE })
+        } else if !self.offen.is_empty() {
             (format!("Analysiere {} Datei(en) …", self.offen.len()), ui::LEISE)
         } else if let Some(f) = self.fehler.last() {
             let mehr = if self.fehler.len() > 1 { format!(" (+{} weitere)", self.fehler.len() - 1) } else { String::new() };
@@ -726,7 +890,7 @@ impl App {
                 klick = Some(m.id);
             }
         }
-        for (j, p) in self.offen.iter().enumerate() {
+        for (j, (p, _)) in self.offen.iter().enumerate() {
             let k = kachel_rect(inhalt, n + j, spalten, kw, kh, self.medien_scroll);
             let (bild, name) = k.oben_ab(kh - 26.0);
             g.rund(bild, 6.0, ui::PANEL_2.alpha(0.6));
@@ -757,7 +921,9 @@ impl App {
         let (id, aktiv) = (z.id, z.aktiv);
         if ui.e.losgelassen || !ui.e.links_unten {
             self.medien_ziehen = None;
-            if let (true, Some((t, spur))) = (aktiv, self.zl.ton_ziel(m)) {
+            if let (true, Some((t, spur))) = (aktiv, self.zl.ueber_ziel(m)) {
+                self.auf_ueberspur(id, t, spur);
+            } else if let (true, Some((t, spur))) = (aktiv, self.zl.ton_ziel(m)) {
                 self.auf_tonspur(id, t, spur);
             } else if aktiv && self.zl.ueber(m) {
                 let i = self.zl.einfuege_index(&self.projekt, m.0);
@@ -823,7 +989,12 @@ impl App {
             g.flaeche(flaeche, Farbe::hex(0x000000));
             // Im Projektformat: jedes Bild mit Rand einpassen (wie der Export)
             let bild_r = v_bild.map_or(flaeche, |vb| flaeche.einpassen(vb));
-            let hat_bild = quelle.as_ref().is_none_or(|m| m.video.is_some()) && g.video_zeichnen(bild_r);
+            // Hinter dem Ende der Hauptspur (andere Spuren reichen weiter): Schwarz
+            let haupt_leer = self.modus == Modus::Timeline && self.player.as_ref().is_some_and(|p| p.haupt_leer);
+            let hat_bild = haupt_leer || (quelle.as_ref().is_none_or(|m| m.video.is_some()) && self.haupt_zeichnen(g, flaeche, bild_r));
+            if self.modus == Modus::Timeline && self.trim.is_none() {
+                self.ueber_vorschau(ui, flaeche);
+            }
             if !hat_bild {
                 g.rund_rahmen(flaeche, 0.0, ui::RAND, 1.0);
                 let sy = match quelle.as_ref().map(|m| m.art) {
@@ -860,6 +1031,158 @@ impl App {
         };
         let standbild = quelle.as_ref().is_some_and(|m| m.art == Art::Bild);
         self.steuerleiste(ui, steuer, fps, standbild);
+    }
+
+    /// Bild der Hauptspur in `bild_r` zeichnen; waehrend eines Uebergangs beide Clips
+    /// im Projektbild `f`, mit denselben Formeln wie FFmpeg `xfade` (dort laeuft
+    /// `progress` P = 1 - p). Liefert false, wenn noch kein Bild da ist.
+    fn haupt_zeichnen(&self, g: &Grafik, f: R, bild_r: R) -> bool {
+        use crate::projekt::smoothstep;
+        let ue = match self.modus {
+            Modus::Timeline if self.trim.is_none() => self.player.as_ref().and_then(|p| p.uebergang),
+            _ => None,
+        };
+        let Some(u) = ue else { return g.video_zeichnen(bild_r) };
+        let e_b = crate::player::UE_EBENE;
+        let b_r = g.ebene_verhaeltnis(e_b).map_or(f, |v| f.einpassen(v));
+        let (p, gp) = (u.p.clamp(0.0, 1.0), 1.0 - u.p.clamp(0.0, 1.0));
+        let schieben = |r: R, dx: f32| R::neu(r.x + dx, r.y, r.w, r.h);
+        g.clip(f);
+        let hat = match u.art {
+            UeArt::Keiner | UeArt::Ueberblenden => {
+                let a = g.ebene_zeichnen(0, bild_r, 1.0);
+                g.ebene_zeichnen(e_b, b_r, p);
+                a
+            }
+            UeArt::Schwarzblende => {
+                // A·wa + B·wb, dazwischen Schwarz
+                let wa = smoothstep(0.8, 1.0, gp) * gp;
+                let wb = (1.0 - smoothstep(0.2, 1.0, gp)) * p;
+                let a = g.ebene_zeichnen(0, bild_r, if wb < 0.999 { wa / (1.0 - wb) } else { 0.0 });
+                g.ebene_zeichnen(e_b, b_r, wb);
+                a
+            }
+            UeArt::Wischen => {
+                // B erscheint von rechts: rechts von (1 - p) · Breite
+                let a = g.ebene_zeichnen(0, bild_r, 1.0);
+                let grenze = f.x + gp * f.w;
+                g.clip(R::neu(grenze, f.y, (f.rechts() - grenze).max(0.0), f.h));
+                g.ebene_zeichnen(e_b, b_r, 1.0);
+                g.clip_ende();
+                a
+            }
+            UeArt::Schieben => {
+                // A schiebt nach links hinaus, B kommt von rechts nach
+                let a = g.ebene_zeichnen(0, schieben(bild_r, -p * f.w), 1.0);
+                g.ebene_zeichnen(e_b, schieben(b_r, gp * f.w), 1.0);
+                a
+            }
+            UeArt::Zoom => {
+                // Erste Haelfte: in die Mitte von A hineinzoomen, zweite: zu B ueberblenden
+                let zf = smoothstep(0.5, 1.0, gp).max(1.0 / 400.0);
+                let wa = smoothstep(0.0, 0.5, gp);
+                let (mx, my) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+                let gross = R::neu(mx + (bild_r.x - mx) / zf, my + (bild_r.y - my) / zf, bild_r.w / zf, bild_r.h / zf);
+                g.ebene_zeichnen(e_b, b_r, 1.0);
+                g.ebene_zeichnen(0, gross, wa)
+            }
+        };
+        g.clip_ende();
+        hat || g.video_verhaeltnis().is_some()
+    }
+
+    /// Sichtbare Bild-in-Bild-Ebenen im Projektbild `f`: (Spur, Clip, Rechteck), unterste zuerst
+    fn ueber_ebenen(&self, g: &Grafik, f: R) -> Vec<(usize, FreiClip, R)> {
+        let Some(p) = &self.player else { return Vec::new() };
+        p.sichtbar
+            .iter()
+            .enumerate()
+            .filter_map(|(spur, id)| {
+                let c = *self.projekt.ueber_clip((*id)?)?;
+                let v = g.ebene_verhaeltnis(spur + 1)?;
+                let [x, y, w, h] = c.lage.rechteck(v, f.w, f.h);
+                Some((spur, c, R::neu(f.x + x, f.y + y, w, h)))
+            })
+            .collect()
+    }
+
+    /// Bild-in-Bild ueber das Bild der Hauptspur legen (Projektbild `f`). Maus: Clip
+    /// anklicken = waehlen, ziehen = verschieben (rastet an der Mitte ein), Ecke des
+    /// gewaehlten Clips ziehen = Groesse.
+    fn ueber_vorschau(&mut self, ui: &Ui, f: R) {
+        let g = ui.g;
+        // Texte liegen obenauf: sie bekommen die Maus zuerst
+        let (texte, text_genommen, text_rasten) = self.texte_maus(ui, f);
+        let ecken = |r: R| [(r.x, r.y), (r.rechts(), r.y), (r.x, r.unten()), (r.rechts(), r.unten())];
+        // --- Druecken
+        if self.vorschau_zug.is_none() && self.text_zug.is_none() && !text_genommen && ui.gedrueckt_in(f.innen(-10.0)) {
+            let ebenen = self.ueber_ebenen(g, f);
+            let m = ui.e.maus;
+            let an_ecke = |r: R| ecken(r).iter().any(|e| (m.0 - e.0).abs() <= 9.0 && (m.1 - e.1).abs() <= 9.0);
+            let gewaehlt = ebenen.iter().find(|e| Some(e.1.id) == self.zl.auswahl && an_ecke(e.2)).map(|e| (*e, true));
+            let treffer = gewaehlt.or_else(|| ebenen.iter().rev().find(|e| e.2.enthaelt(m)).map(|e| (*e, false)));
+            if let Some(((_, c, r), groesse)) = treffer {
+                self.projekt.merken();
+                self.zl.auswahl = Some(c.id);
+                self.fokus = Bereich::Timeline;
+                let mitte = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let abstand0 = (m.0 - mitte.0).hypot(m.1 - mitte.1).max(1.0);
+                self.vorschau_zug = Some(VorschauZug { id: c.id, groesse, maus0: m, lage0: c.lage, mitte, abstand0 });
+            }
+        }
+        // --- Ziehen
+        let mut einrasten = (false, false);
+        if let Some(z) = self.vorschau_zug {
+            let m = ui.e.maus;
+            let mut l = z.lage0;
+            if z.groesse {
+                l.groesse = z.lage0.groesse * (m.0 - z.mitte.0).hypot(m.1 - z.mitte.1) / z.abstand0;
+            } else {
+                l.x = z.lage0.x + (m.0 - z.maus0.0) / f.w.max(1.0);
+                l.y = z.lage0.y + (m.1 - z.maus0.1) / f.h.max(1.0);
+                // an der Bildmitte einrasten (Hilfslinie)
+                if ((l.x - 0.5) * f.w).abs() < 6.0 {
+                    l.x = 0.5;
+                    einrasten.0 = true;
+                }
+                if ((l.y - 0.5) * f.h).abs() < 6.0 {
+                    l.y = 0.5;
+                    einrasten.1 = true;
+                }
+            }
+            self.projekt.lage_setzen(z.id, l);
+            self.braucht_bilder = true;
+            if ui.e.losgelassen || !ui.e.links_unten {
+                self.projekt.merken_ohne_wirkung_verwerfen();
+                self.vorschau_zug = None;
+            }
+        }
+        // --- Zeichnen (mit der Lage nach diesem Ziehschritt)
+        let ebenen = self.ueber_ebenen(g, f);
+        g.clip(f);
+        for (spur, c, r) in &ebenen {
+            g.ebene_zeichnen(spur + 1, *r, c.lage.deckkraft);
+        }
+        self.texte_zeichnen(ui, f, &texte);
+        let einrasten = (einrasten.0 || text_rasten.0, einrasten.1 || text_rasten.1);
+        if einrasten.0 {
+            g.linie((f.x + f.w / 2.0, f.y), (f.x + f.w / 2.0, f.unten()), ui::AKZENT.alpha(0.8), 1.0);
+        }
+        if einrasten.1 {
+            g.linie((f.x, f.y + f.h / 2.0), (f.rechts(), f.y + f.h / 2.0), ui::AKZENT.alpha(0.8), 1.0);
+        }
+        g.clip_ende();
+        self.texte_rahmen(ui, &texte);
+        if let Some((_, _, r)) = ebenen.iter().find(|e| Some(e.1.id) == self.zl.auswahl) {
+            g.rund_rahmen(*r, 0.0, ui::AKZENT, 1.5);
+            for (x, y) in ecken(*r) {
+                let k = R::neu(x - 5.0, y - 5.0, 10.0, 10.0);
+                g.flaeche(k, ui::AKZENT);
+                g.rund_rahmen(k, 0.0, Farbe::hex(0x000000), 1.0);
+            }
+        } else if let Some((_, _, r)) = ebenen.iter().rev().find(|e| ui.ueber(e.2) && self.vorschau_zug.is_none()) {
+            g.rund_rahmen(*r, 0.0, ui::TEXT.alpha(0.5), 1.0);
+        }
     }
 
     /// Regler (Scrubben) und Knoepfe unter der Vorschau
@@ -960,15 +1283,23 @@ impl App {
         let (kopf, inhalt) = r.oben_ab(34.0);
         ui.panel_kopf(kopf, "Eigenschaften", "");
         let inhalt = inhalt.innen_xy(14.0, 6.0);
+        if let Some(id) = self.zl.ue_auswahl.filter(|_| self.modus == Modus::Timeline) {
+            self.uebergang_regler(ui, inhalt, id);
+            return;
+        }
+        if let Some(id) = self.zl.auswahl.filter(|&id| self.modus == Modus::Timeline && self.projekt.text_clip(id).is_some()) {
+            self.text_regler(ui, inhalt, id);
+            return;
+        }
         // Timeline: ausgewaehlter Clip (Video- oder Ton-Clip); sonst die Quelle
         let clip: Option<GewaehlterClip> = if self.modus == Modus::Timeline {
             self.zl.auswahl.and_then(|id| {
                 if let Some(i) = self.projekt.index(id) {
                     let c = self.projekt.clips[i];
-                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: self.projekt.start(i), ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, tonspur: false })
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: self.projekt.start(i), ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, tonspur: false, ueber: false, lage: Lage::default() })
                 } else {
-                    let c = self.projekt.ton_clip(id)?;
-                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: c.start, ein: c.ein, aus: c.aus, ton: c.ton, bild: BildEinst::default(), tempo: c.tempo, tonspur: true })
+                    let (c, bild) = self.projekt.frei_clip(id)?;
+                    Some(GewaehlterClip { id, medien_id: c.medien_id, start: c.start, ein: c.ein, aus: c.aus, ton: c.ton, bild: c.bild, tempo: c.tempo, tonspur: !bild, ueber: bild, lage: c.lage })
                 }
             })
         } else {
@@ -1001,6 +1332,9 @@ impl App {
         if let Some(c) = clip {
             // Reiter: Bild (Video/Foto auf der Hauptspur), Ton, Info
             let mut reiter = Vec::new();
+            if c.ueber {
+                reiter.push((Reiter::Lage, "Lage"));
+            }
             if !c.tonspur && m.art != Art::Audio {
                 reiter.push((Reiter::Bild, "Bild"));
             }
@@ -1040,9 +1374,13 @@ impl App {
                     self.tempo_regler(ui, rest, c);
                     return;
                 }
-                Reiter::Info => {
+                Reiter::Lage => {
+                    self.lage_regler(ui, rest, c);
+                    return;
+                }
+                Reiter::Info | Reiter::Text => {
                     let fps = self.projekt.fps(&self.bib.medien);
-                    abschnitt(if c.tonspur { "Clip auf der Tonspur" } else { "Clip auf der Timeline" }, &mut y);
+                    abschnitt(if c.tonspur { "Clip auf der Tonspur" } else if c.ueber { "Bild-in-Bild-Clip" } else { "Clip auf der Timeline" }, &mut y);
                     zeile("Start", &timecode(c.start, fps), ui::TEXT, &mut y);
                     zeile("Länge", &timecode((c.aus - c.ein) / c.tempo, fps), ui::TEXT, &mut y);
                     if (c.tempo - 1.0).abs() > 1e-6 {
@@ -1117,6 +1455,13 @@ impl App {
             r,
             Kontext { projekt: &mut self.projekt, medien: &medien, film: &self.film, wellen: &self.wellen, kopf: self.kopf, fps, laeuft, von_aussen },
         );
+        if let Some(id) = self.zl.text_angelegt.take() {
+            self.text_bearbeiten(Some(id));
+            self.text_platzhalter = true;
+        }
+        if std::mem::take(&mut self.zl.text_voll) {
+            self.pv.melden("Kein Platz für einen neuen Text: alle Textspuren sind am Abspielkopf belegt.".into(), true);
+        }
         self.bib.medien = medien;
         for a in aktionen {
             match a {
@@ -1271,6 +1616,9 @@ fn statistik_text(p: &Player) -> Vec<String> {
     if p.s.segmente.len() > 1 {
         zeilen.push(format!("Clips    {} auf der Timeline", p.s.segmente.len()));
     }
+    if !p.s.ueber.is_empty() {
+        zeilen.push(format!("BiB      {} Clips · verworfen {}", p.s.ueber.len(), p.stat.ueber_verworfen));
+    }
     zeilen.push(format!("A/V      {:+.1} ms", p.stat.av_abstand * 1000.0));
     let fehler = z.dekodierfehler.load(Relaxed);
     if fehler > 0 {
@@ -1280,6 +1628,19 @@ fn statistik_text(p: &Player) -> Vec<String> {
         zeilen.push(f);
     }
     zeilen
+}
+
+/// Bild-in-Bild im Vorschaubild ziehen
+#[derive(Clone, Copy)]
+struct VorschauZug {
+    id: u32,
+    /// true = an einer Ecke: Groesse aendern, sonst verschieben
+    groesse: bool,
+    maus0: (f32, f32),
+    lage0: Lage,
+    /// Mitte des Clips auf dem Bildschirm beim Druecken
+    mitte: (f32, f32),
+    abstand0: f32,
 }
 
 /// Regler wird gezogen
@@ -1306,11 +1667,16 @@ struct GewaehlterClip {
     bild: BildEinst,
     tempo: f64,
     tonspur: bool,
+    /// Bild-in-Bild-Spur (Stufe 5)
+    ueber: bool,
+    lage: Lage,
 }
 
 /// Reiter im Eigenschaften-Panel (gewaehlter Timeline-Clip)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reiter {
+    Lage,
+    Text,
     Bild,
     Ton,
     Tempo,
@@ -1346,7 +1712,7 @@ impl App {
             }
             let zeile = R::neu(r.x, y, r.w, 24.0);
             let (kr, rest) = zeile.links_ab(84.0);
-            let (regler, wr) = rest.rechts_ab(46.0);
+            let (wr, regler) = rest.rechts_ab(46.0);
             g.text(name, kr, Stil::ui(12.0), ui::LEISE);
             g.text(&text, wr, Stil::ui(11.5).rechts(), ui::TEXT);
             let neu = if ui.doppel_in(regler) {
@@ -1398,6 +1764,85 @@ impl App {
         }
     }
 
+    /// Lage eines Bild-in-Bild-Clips: Groesse, Mitte, Deckkraft. Doppelklick auf einen
+    /// Regler setzt ihn zurueck. Ziehen im Vorschaubild geht ebenso.
+    fn lage_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip) {
+        let g = ui.g;
+        let mut y = r.y + 6.0;
+        let l = c.lage;
+        let grund = Lage::default();
+        let prozent = |v: f32| format!("{:.0} %", v * 100.0);
+        // (Ueberschrift davor, Name, Wert, Min, Max, Grundwert, Anzeige)
+        let zeilen: [(Option<&str>, &str, f32, f32, f32, f32, String); 4] = [
+            (Some("GRÖSSE UND LAGE"), "Größe", l.groesse, GROESSE_MIN, 2.0f32.min(GROESSE_MAX), grund.groesse, prozent(l.groesse)),
+            (None, "Mitte links", l.x, -0.5, 1.5, 0.5, prozent(l.x)),
+            (None, "Mitte oben", l.y, -0.5, 1.5, 0.5, prozent(l.y)),
+            (Some("DECKKRAFT"), "Deckkraft", l.deckkraft, 0.0, 1.0, 1.0, prozent(l.deckkraft)),
+        ];
+        for (i, (titel, name, wert, min, max, grundwert, text)) in zeilen.into_iter().enumerate() {
+            if let Some(t) = titel {
+                y += 6.0;
+                g.text(t, R::neu(r.x, y, r.w, 18.0), Stil::ui(11.0), ui::LEISE);
+                y += 22.0;
+            }
+            let zeile = R::neu(r.x, y, r.w, 24.0);
+            let (kr, rest) = zeile.links_ab(84.0);
+            let (wr, regler) = rest.rechts_ab(46.0);
+            g.text(name, kr, Stil::ui(12.0), ui::LEISE);
+            g.text(&text, wr, Stil::ui(11.5).rechts(), ui::TEXT);
+            let neu = if ui.doppel_in(regler) {
+                self.projekt.merken();
+                Some((grundwert, ReglerPhase::Ende))
+            } else {
+                ui.regler(regler, wert, min, max).map(|(v, phase)| {
+                    // auf Prozent runden, am Grundwert einrasten
+                    let v = if (v - grundwert).abs() < 0.02 * (max - min) { grundwert } else { (v * 100.0).round() / 100.0 };
+                    (v, phase)
+                })
+            };
+            if let Some((v, phase)) = neu {
+                if phase == ReglerPhase::Start {
+                    self.projekt.merken();
+                }
+                let mut nl = l;
+                match i {
+                    0 => nl.groesse = v,
+                    1 => nl.x = v,
+                    2 => nl.y = v,
+                    _ => nl.deckkraft = v,
+                }
+                self.projekt.lage_setzen(c.id, nl);
+                if phase == ReglerPhase::Ende {
+                    self.projekt.merken_ohne_wirkung_verwerfen();
+                }
+            }
+            y += 28.0;
+        }
+        y += 8.0;
+        let (k1, rest) = R::neu(r.x, y, r.w, 30.0).links_ab((r.w - 8.0) / 2.0);
+        let (_, k2) = rest.links_ab(8.0);
+        if ui.knopf(k1, None, "Mittig", KnopfArt::Normal, l.x != 0.5 || l.y != 0.5) {
+            self.projekt.merken();
+            self.projekt.lage_setzen(c.id, Lage { x: 0.5, y: 0.5, ..l });
+        }
+        if ui.knopf(k2, None, "Bildfüllend", KnopfArt::Normal, l.groesse != 1.0 || l.x != 0.5 || l.y != 0.5) {
+            self.projekt.merken();
+            self.projekt.lage_setzen(c.id, Lage { x: 0.5, y: 0.5, groesse: 1.0, ..l });
+        }
+        y += 38.0;
+        if ui.knopf(R::neu(r.x, y, r.w, 30.0), None, "Lage zurücksetzen", KnopfArt::Normal, l != grund) {
+            self.projekt.merken();
+            self.projekt.lage_setzen(c.id, grund);
+        }
+        y += 42.0;
+        g.text(
+            "Im Vorschaubild: Clip ziehen = verschieben, Ecke ziehen = Größe.",
+            R::neu(r.x, y, r.w, 36.0),
+            Stil::ui(11.5).umbrechen(),
+            ui::LEISE,
+        );
+    }
+
     /// Tempo 0,25x .. 4x: Regler (logarithmisch, rastet bei 1x ein), feste Stufen.
     /// Gezogen wird nur angezeigt, gesetzt erst beim Loslassen.
     fn tempo_regler(&mut self, ui: &Ui, r: R, c: GewaehlterClip) {
@@ -1413,7 +1858,7 @@ impl App {
         };
         let zeile = R::neu(r.x, y, r.w, 24.0);
         let (kr, rest) = zeile.links_ab(84.0);
-        let (regler, wr) = rest.rechts_ab(46.0);
+        let (wr, regler) = rest.rechts_ab(46.0);
         g.text("Tempo", kr, Stil::ui(12.0), ui::LEISE);
         g.text(&tempo_text(gezeigt), wr, Stil::ui(11.5).rechts(), ui::TEXT);
         let mut setzen = None;
@@ -1458,7 +1903,7 @@ impl App {
         y += 22.0;
         if self.tempo_passt_nicht == Some(c.id) {
             g.text(
-                "Langsamer geht nicht: der Clip würde den nächsten auf der Tonspur überlappen.",
+                "Langsamer geht nicht: der Clip würde den nächsten auf seiner Spur überlappen.",
                 R::neu(r.x, y, r.w, 36.0),
                 Stil::ui(11.5).umbrechen(),
                 ui::WARN,
@@ -1482,7 +1927,7 @@ impl App {
         for (i, (name, wert, min, max, text)) in zeilen.into_iter().enumerate() {
             let zeile = R::neu(r.x, y, r.w, 24.0);
             let (kr, rest) = zeile.links_ab(84.0);
-            let (regler, wr) = rest.rechts_ab(46.0);
+            let (wr, regler) = rest.rechts_ab(46.0);
             g.text(name, kr, Stil::ui(12.0), ui::LEISE);
             g.text(&text, wr, Stil::ui(11.5).rechts(), ui::TEXT);
             if c.ton.stumm {
@@ -1514,7 +1959,7 @@ impl App {
             self.projekt.merken();
             self.projekt.ton_setzen(c.id, TonEinst { stumm: !c.ton.stumm, ..c.ton });
         }
-        if !c.tonspur {
+        if !c.tonspur && !c.ueber {
             let kann = !c.ton.stumm && m.art == Art::Video;
             if ui.knopf(k2, Some(sym::TON_ABTRENNEN), "Abtrennen", KnopfArt::Normal, kann) {
                 self.zl.ton_abtrennen(&mut self.projekt, &self.bib.medien);

@@ -27,9 +27,11 @@ cbuffer P : register(b0) {
     float4 sonst;     // Skala (Codewert je 1.0), Drehung (0..3), HDR (0/1 PQ/2 HLG), Spitze (x 100 cd/m2)
     float4 anpass;    // Helligkeit (Anteil des Codebereichs), Kontrast, Saettigung, Mitte (Codewert, 0 = aus)
     float4 ausschn;   // sichtbarer Bereich im gedrehten Bild: x, y, Breite, Hoehe (0..1)
+    float4 extra;     // x: Alpha-Ebene vorhanden (0/1)
 };
 Texture2D<float>  ty : register(t0);
 Texture2D<float2> tc : register(t1);
+Texture2D<float>  ta : register(t2);
 SamplerState abt : register(s0);
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -126,7 +128,10 @@ float4 ps(V i) : SV_Target {
             rgb = float3(yl + 1.5748 * cn.y, yl - 0.1873 * cn.x - 0.4681 * cn.y, yl + 1.8556 * cn.x);
         }
     }
-    return float4(saturate(rgb), 1);
+    // vormultipliert (Direct2D legt Bild-in-Bild damit ueber die Hauptspur; auf der
+    // Hauptspur wird Transparentes schwarz - wie der Export)
+    float a = extra.x > 0.5 ? ta.Sample(abt, q) : 1.0;
+    return float4(saturate(rgb) * a, a);
 }
 "#;
 
@@ -138,6 +143,7 @@ struct Parameter {
     sonst: [f32; 4],
     anpass: [f32; 4],
     ausschn: [f32; 4],
+    extra: [f32; 4],
 }
 
 struct Texturen {
@@ -146,7 +152,9 @@ struct Texturen {
     hoehe: u32,
     y: ID3D11Texture2D,
     c: ID3D11Texture2D,
-    srv: [Option<ID3D11ShaderResourceView>; 2],
+    /// Alpha-Ebene (nur transparente Quellen)
+    a: Option<ID3D11Texture2D>,
+    srv: [Option<ID3D11ShaderResourceView>; 3],
 }
 
 struct Ziel {
@@ -156,6 +164,19 @@ struct Ziel {
     bitmap: ID2D1Bitmap1,
 }
 
+/// Eine Ebene: eigenes Bild (Hauptspur oder eine Bild-in-Bild-Spur)
+#[derive(Default)]
+pub struct Ebene {
+    tex: Option<Texturen>,
+    ziel: Option<Ziel>,
+    /// Ein Bild ist da (sonst Platzhalter zeichnen)
+    pub hat_bild: bool,
+}
+
+/// Ebenen: 0 = Hauptspur, 1.. = Bild-in-Bild-Spuren, die letzte = naechster Clip
+/// waehrend eines Uebergangs (Stufe 6c)
+pub const EBENEN: usize = 2 + crate::projekt::BILDSPUREN_MAX;
+
 pub struct VideoAnzeige {
     geraet: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -163,11 +184,9 @@ pub struct VideoAnzeige {
     ps: ID3D11PixelShader,
     abtaster: ID3D11SamplerState,
     puffer: ID3D11Buffer,
+    /// Zuletzt in den Konstantenpuffer geschrieben (gilt fuer alle Ebenen)
     param: Option<Parameter>,
-    tex: Option<Texturen>,
-    ziel: Option<Ziel>,
-    /// Ein Bild ist da (sonst Platzhalter zeichnen)
-    pub hat_bild: bool,
+    pub ebenen: Vec<Ebene>,
 }
 
 fn uebersetzen(einstieg: PCSTR, ziel: PCSTR) -> Result<Vec<u8>> {
@@ -240,9 +259,7 @@ impl VideoAnzeige {
                 abtaster: abtaster.unwrap(),
                 puffer: puffer.unwrap(),
                 param: None,
-                tex: None,
-                ziel: None,
-                hat_bild: false,
+                ebenen: (0..EBENEN).map(|_| Ebene::default()).collect(),
             })
         }
     }
@@ -269,9 +286,10 @@ impl VideoAnzeige {
         Ok(t.unwrap())
     }
 
-    fn texturen_pruefen(&mut self, b: &VeBild) -> Result<()> {
+    fn texturen_pruefen(&mut self, e: usize, b: &VeBild) -> Result<()> {
         let (w, h) = (b.breite.max(1) as u32, b.hoehe.max(1) as u32);
-        if self.tex.as_ref().is_some_and(|t| t.format == b.format && t.breite == w && t.hoehe == h) {
+        let alpha = !b.alpha.is_null();
+        if self.ebenen[e].tex.as_ref().is_some_and(|t| t.format == b.format && t.breite == w && t.hoehe == h && t.a.is_some() == alpha) {
             return Ok(());
         }
         let (fy, fc) = if b.format == 1 {
@@ -281,56 +299,68 @@ impl VideoAnzeige {
         };
         let y = self.textur(w, h, fy, D3D11_BIND_SHADER_RESOURCE)?;
         let c = self.textur(w.div_ceil(2), h.div_ceil(2), fc, D3D11_BIND_SHADER_RESOURCE)?;
-        let (mut sy, mut sc) = (None, None);
+        let a = if alpha { Some(self.textur(w, h, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE)?) } else { None };
+        let (mut sy, mut sc, mut sa) = (None, None, None);
         unsafe {
             self.geraet.CreateShaderResourceView(&y, None, Some(&mut sy))?;
             self.geraet.CreateShaderResourceView(&c, None, Some(&mut sc))?;
+            if let Some(a) = &a {
+                self.geraet.CreateShaderResourceView(a, None, Some(&mut sa))?;
+            }
         }
-        self.tex = Some(Texturen { format: b.format, breite: w, hoehe: h, y, c, srv: [sy, sc] });
+        self.ebenen[e].tex = Some(Texturen { format: b.format, breite: w, hoehe: h, y, c, a, srv: [sy, sc, sa] });
         Ok(())
     }
 
-    fn ziel_pruefen(&mut self, d2d: &ID2D1DeviceContext, w: u32, h: u32) -> Result<()> {
-        if self.ziel.as_ref().is_some_and(|z| z.breite == w && z.hoehe == h) {
+    fn ziel_pruefen(&mut self, e: usize, d2d: &ID2D1DeviceContext, w: u32, h: u32) -> Result<()> {
+        if self.ebenen[e].ziel.as_ref().is_some_and(|z| z.breite == w && z.hoehe == h) {
             return Ok(());
         }
-        self.ziel = None;
+        self.ebenen[e].ziel = None;
         let t = self.textur(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
         let mut rtv = None;
         unsafe {
             self.geraet.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
             let flaeche: IDXGISurface = t.cast()?;
             let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                // vormultipliert: Bild-in-Bild wird mit Deckkraft (und Alpha) darueber gelegt
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: 96.0,
                 dpiY: 96.0,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
                 colorContext: ManuallyDrop::new(None),
             };
             let bitmap = d2d.CreateBitmapFromDxgiSurface(&flaeche, Some(&props))?;
-            self.ziel = Some(Ziel { breite: w, hoehe: h, rtv: rtv.unwrap(), bitmap });
+            self.ebenen[e].ziel = Some(Ziel { breite: w, hoehe: h, rtv: rtv.unwrap(), bitmap });
         }
         Ok(())
     }
 
-    /// Bild hochladen und in RGB umrechnen. `drehung` wie in medien.rs (Grad, -90/90/180,
-    /// Drehung der Datei); `einst` = Bildeinstellungen des Clips (eigene Drehung, Zuschnitt, Farbe).
-    pub fn hochladen(&mut self, d2d: &ID2D1DeviceContext, b: &crate::ff::Bild, drehung: i32, einst: &BildEinst) -> Result<()> {
+    /// Bild in Ebene `e` hochladen und in RGB umrechnen. `drehung` wie in medien.rs (Grad,
+    /// -90/90/180, Drehung der Datei); `einst` = Bildeinstellungen des Clips (eigene
+    /// Drehung, Zuschnitt, Farbe).
+    pub fn hochladen(&mut self, e: usize, d2d: &ID2D1DeviceContext, b: &crate::ff::Bild, drehung: i32, einst: &BildEinst) -> Result<()> {
+        if e >= self.ebenen.len() {
+            return Ok(());
+        }
         let drehung = einst.gesamt_drehung(drehung);
         let quer = drehung.abs() == 90;
         let (zw, zh) = if quer { (b.hoehe as u32, b.breite as u32) } else { (b.breite as u32, b.hoehe as u32) };
         let a = einst.ausschnitt();
         let (zw, zh) = ((zw as f32 * a[2]).round() as u32, (zh as f32 * a[3]).round() as u32);
-        self.ziel_pruefen(d2d, zw.max(1), zh.max(1))?;
-        self.texturen_pruefen(b)?;
+        self.ziel_pruefen(e, d2d, zw.max(1), zh.max(1))?;
+        self.texturen_pruefen(e, b)?;
         let param = parameter(b, drehung, einst);
-        let tex = self.tex.as_ref().unwrap();
+        let tex = self.ebenen[e].tex.as_ref().unwrap();
         unsafe {
             self.ctx.UpdateSubresource(&tex.y, 0, None, b.ebene(0).as_ptr() as *const _, b.zeile[0] as u32, 0);
             self.ctx.UpdateSubresource(&tex.c, 0, None, b.ebene(1).as_ptr() as *const _, b.zeile[1] as u32, 0);
+            if let (Some(a), Some(daten)) = (&tex.a, b.alpha()) {
+                self.ctx.UpdateSubresource(a, 0, None, daten.as_ptr() as *const _, b.alpha_zeile as u32, 0);
+            }
         }
         let srv = tex.srv.clone();
-        let ziel = self.ziel.as_ref().unwrap();
+        let ziel = self.ebenen[e].ziel.as_ref().unwrap();
         unsafe {
             let ctx = &self.ctx;
             if self.param != Some(param) {
@@ -356,26 +386,34 @@ impl VideoAnzeige {
             ctx.Draw(3, 0);
             // Ziel wieder loesen, damit Direct2D es lesen kann
             ctx.OMSetRenderTargets(None, None);
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None]));
         }
-        self.hat_bild = true;
+        self.ebenen[e].hat_bild = true;
         Ok(())
     }
 
-    pub fn zeichnen(&self, d2d: &ID2D1DeviceContext, r: D2D_RECT_F) {
-        if !self.hat_bild {
-            return;
-        }
-        if let Some(z) = &self.ziel {
+    /// Ebene `e` in `r` zeichnen, mit Deckkraft (0..1)
+    pub fn zeichnen(&self, e: usize, d2d: &ID2D1DeviceContext, r: D2D_RECT_F, deckkraft: f32) -> bool {
+        let Some(eb) = self.ebenen.get(e).filter(|eb| eb.hat_bild) else { return false };
+        if let Some(z) = &eb.ziel {
             unsafe {
-                d2d.DrawBitmap(&z.bitmap, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                d2d.DrawBitmap(&z.bitmap, Some(&r), deckkraft, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             }
         }
+        true
     }
 
-    /// Seitenverhaeltnis des angezeigten Bildes
-    pub fn verhaeltnis(&self) -> Option<f32> {
-        self.ziel.as_ref().filter(|_| self.hat_bild).map(|z| z.breite as f32 / z.hoehe.max(1) as f32)
+    /// Seitenverhaeltnis des angezeigten Bildes der Ebene `e`
+    pub fn verhaeltnis(&self, e: usize) -> Option<f32> {
+        let eb = self.ebenen.get(e)?;
+        eb.ziel.as_ref().filter(|_| eb.hat_bild).map(|z| z.breite as f32 / z.hoehe.max(1) as f32)
+    }
+
+    /// Alle Ebenen leeren (Platzhalter zeigen)
+    pub fn leeren(&mut self) {
+        for e in &mut self.ebenen {
+            e.hat_bild = false;
+        }
     }
 }
 
@@ -427,7 +465,8 @@ fn parameter(b: &VeBild, drehung: i32, einst: &BildEinst) -> Parameter {
     } else {
         [0.0, 1.0, 1.0, 0.0]
     };
-    Parameter { bereich, koeff, sonst: [skala, dreh, hdr, 10.0], anpass, ausschn: einst.ausschnitt() }
+    let extra = [if b.alpha.is_null() { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0];
+    Parameter { bereich, koeff, sonst: [skala, dreh, hdr, 10.0], anpass, ausschn: einst.ausschnitt(), extra }
 }
 
 #[cfg(test)]

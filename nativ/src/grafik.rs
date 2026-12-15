@@ -18,6 +18,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::projekt::{TextStil, SCHRIFTEN};
+
 // ---------------------------------------------------------------- Grundtypen
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -169,6 +171,8 @@ pub struct Grafik {
     dwrite: IDWriteFactory,
     pinsel: ID2D1SolidColorBrush,
     formate: RefCell<HashMap<(u32, bool, Schrift), Format>>,
+    /// Gerenderte Texte der Vorschau (Stufe 6), nur auf der GPU
+    texte: RefCell<HashMap<u64, TextBild>>,
     dpi: f32,
     ziel_gesetzt: bool,
 }
@@ -227,6 +231,7 @@ impl Grafik {
                 dwrite,
                 pinsel,
                 formate: RefCell::new(HashMap::new()),
+                texte: RefCell::new(HashMap::new()),
                 dpi,
                 ziel_gesetzt: false,
             };
@@ -408,11 +413,11 @@ impl Grafik {
 
     // ------------------------------------------------------------ Video
 
-    /// Neues Videobild hochladen (vor `beginnen` aufrufen).
-    /// false = das Bild liess sich nicht anzeigen
-    pub fn video_hochladen(&self, b: &crate::ff::Bild, drehung: i32, einst: &crate::projekt::BildEinst) -> bool {
+    /// Neues Videobild in Ebene `e` hochladen (vor `beginnen` aufrufen; 0 = Hauptspur,
+    /// 1.. = Bild-in-Bild). false = das Bild liess sich nicht anzeigen
+    pub fn video_hochladen(&self, e: usize, b: &crate::ff::Bild, drehung: i32, einst: &crate::projekt::BildEinst) -> bool {
         match self.video.borrow_mut().as_mut() {
-            Some(v) => match v.hochladen(&self.ctx, b, drehung, einst) {
+            Some(v) => match v.hochladen(e, &self.ctx, b, drehung, einst) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("VideoEditor: Bild anzeigen: {e}");
@@ -423,24 +428,30 @@ impl Grafik {
         }
     }
 
-    /// Letztes Videobild in `r` zeichnen. false = keins da.
+    /// Letztes Bild der Hauptspur in `r` zeichnen. false = keins da.
     pub fn video_zeichnen(&self, r: R) -> bool {
+        self.ebene_zeichnen(0, r, 1.0)
+    }
+
+    /// Letztes Bild der Ebene `e` in `r` zeichnen, mit Deckkraft. false = keins da.
+    pub fn ebene_zeichnen(&self, e: usize, r: R, deckkraft: f32) -> bool {
         match self.video.borrow().as_ref() {
-            Some(v) if v.hat_bild => {
-                v.zeichnen(&self.ctx, r.d2d());
-                true
-            }
-            _ => false,
+            Some(v) => v.zeichnen(e, &self.ctx, r.d2d(), deckkraft),
+            None => false,
         }
     }
 
     pub fn video_verhaeltnis(&self) -> Option<f32> {
-        self.video.borrow().as_ref().and_then(|v| v.verhaeltnis())
+        self.ebene_verhaeltnis(0)
+    }
+
+    pub fn ebene_verhaeltnis(&self, e: usize) -> Option<f32> {
+        self.video.borrow().as_ref().and_then(|v| v.verhaeltnis(e))
     }
 
     pub fn video_leeren(&self) {
         if let Some(v) = self.video.borrow_mut().as_mut() {
-            v.hat_bild = false;
+            v.leeren();
         }
     }
 
@@ -482,6 +493,169 @@ impl Grafik {
     pub fn bildrate(&self) -> f64 {
         self.bildrate
     }
+
+    // ------------------------------------------------------------ Texte (Stufe 6)
+
+    /// Text in ein eigenes Bild rendern, fuer ein Projektbild von `bw` × `bh` Pixeln.
+    /// Vorschau und Export benutzen genau diese Funktion, damit der Text gleich aussieht.
+    /// Darf nicht aufgerufen werden, waehrend ein `clip` aktiv ist.
+    fn text_rendern(&self, text: &str, stil: &TextStil, bw: u32, bh: u32) -> Option<TextBild> {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        if w.is_empty() || bw < 2 || bh < 2 {
+            return None;
+        }
+        let px = (stil.groesse * bh as f32).max(2.0);
+        unsafe {
+            let format = self
+                .dwrite
+                .CreateTextFormat(
+                    &HSTRING::from(SCHRIFTEN[stil.schrift as usize % SCHRIFTEN.len()]),
+                    None,
+                    if stil.fett { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                    if stil.kursiv { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    px,
+                    &HSTRING::from("de-de"),
+                )
+                .ok()?;
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let layout = self.dwrite.CreateTextLayout(&w, &format, 100000.0, 100000.0).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m).ok()?;
+            // Breite = laengste Zeile, darin links/mittig/rechts ausrichten
+            let _ = layout.SetMaxWidth(m.widthIncludingTrailingWhitespace.max(1.0));
+            let _ = layout.SetTextAlignment(match stil.ausrichtung {
+                0 => DWRITE_TEXT_ALIGNMENT_LEADING,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_CENTER,
+            });
+            let (tw, th) = (m.widthIncludingTrailingWhitespace, m.height);
+            let rand = if stil.hintergrund { px * 0.3 } else { px * 0.06 + 2.0 };
+            let schatten = (px * 0.05).max(1.0);
+            let iw = (tw + 2.0 * rand + schatten).ceil().min(8192.0) as u32;
+            let ih = (th + 2.0 * rand + schatten).ceil().min(8192.0) as u32;
+            // Mitte des Textkastens (ohne Schatten) liegt auf (x, y)
+            let x = (stil.x * bw as f32 - (tw + 2.0 * rand) / 2.0).round() as i32;
+            let y = (stil.y * bh as f32 - (th + 2.0 * rand) / 2.0).round() as i32;
+
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let bild = self.ctx.CreateBitmap(D2D_SIZE_U { width: iw, height: ih }, None, 0, &props).ok()?;
+
+            // Zustand sichern, ins eigene Bild zeichnen, Zustand zurueck
+            let altes_ziel = self.ctx.GetTarget().ok();
+            let (mut dx, mut dy) = (0.0, 0.0);
+            self.ctx.GetDpi(&mut dx, &mut dy);
+            let mut trafo = Matrix3x2::default();
+            self.ctx.GetTransform(&mut trafo);
+            self.ctx.SetTarget(&bild);
+            self.ctx.SetDpi(96.0, 96.0);
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            if stil.hintergrund {
+                let r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 0.0, top: 0.0, right: tw + 2.0 * rand, bottom: th + 2.0 * rand },
+                    radiusX: px * 0.15,
+                    radiusY: px * 0.15,
+                };
+                self.ctx.FillRoundedRectangle(&r, self.pinsel(Farbe(stil.hg_farbe, stil.hg_deckkraft)));
+            }
+            let ursprung = Vector2 { X: rand - m.left, Y: rand - m.top };
+            if stil.schatten {
+                let s = Vector2 { X: ursprung.X + schatten, Y: ursprung.Y + schatten };
+                self.ctx.DrawTextLayout(s, &layout, self.pinsel(Farbe(0x000000, 0.6)), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            self.ctx.DrawTextLayout(ursprung, &layout, self.pinsel(Farbe(stil.farbe, 1.0)), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.ctx.SetTarget(altes_ziel.as_ref());
+            self.ctx.SetDpi(dx, dy);
+            self.ctx.SetTransform(&trafo);
+            Some(TextBild { bild, x, y, w: iw, h: ih })
+        }
+    }
+
+    /// Text in der Vorschau zeichnen: `f` = Projektbild in DIPs, das Projektbild ist
+    /// `bw` × `bh` Pixel gross (Export-Aufloesung). Gerendert wird in der Bildschirm-
+    /// aufloesung der Vorschau und gemerkt, solange sich nichts aendert.
+    /// Liefert den Kasten des Textes (DIPs) fuer Auswahl und Ziehen.
+    pub fn text_zeichnen(&self, text: &str, stil: &TextStil, f: R, deckkraft: f32) -> Option<R> {
+        let skala = self.dpi / 96.0;
+        let (pw, ph) = ((f.w * skala).round().max(2.0) as u32, (f.h * skala).round().max(2.0) as u32);
+        let schluessel = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            format!("{stil:?}").hash(&mut h);
+            (pw, ph).hash(&mut h);
+            h.finish()
+        };
+        if !self.texte.borrow().contains_key(&schluessel) {
+            let tb = self.text_rendern(text, stil, pw, ph)?;
+            let mut t = self.texte.borrow_mut();
+            if t.len() > 48 {
+                t.clear();
+            }
+            t.insert(schluessel, tb);
+        }
+        let t = self.texte.borrow();
+        let tb = &t[&schluessel];
+        let ziel = R::neu(f.x + tb.x as f32 / skala, f.y + tb.y as f32 / skala, tb.w as f32 / skala, tb.h as f32 / skala);
+        if deckkraft > 0.001 {
+            unsafe {
+                self.ctx.DrawBitmap(&tb.bild, Some(&ziel.d2d()), deckkraft.min(1.0), D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+        }
+        Some(ziel)
+    }
+
+    /// Text fuer den Export rendern: BGRA mit geradem (nicht vormultipliziertem) Alpha,
+    /// Lage (x, y) und Groesse in Pixeln des Ausgabebildes. Nur im RAM.
+    pub fn text_pixel(&self, text: &str, stil: &TextStil, bw: u32, bh: u32) -> Option<(Vec<u8>, i32, i32, u32, u32)> {
+        let tb = self.text_rendern(text, stil, bw, bh)?;
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let lesbar = self.ctx.CreateBitmap(D2D_SIZE_U { width: tb.w, height: tb.h }, None, 0, &props).ok()?;
+            let _ = self.ctx.Flush(None, None);
+            lesbar.CopyFromBitmap(None, &tb.bild, None).ok()?;
+            let karte = lesbar.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            let zeile = tb.w as usize * 4;
+            let mut daten = vec![0u8; zeile * tb.h as usize];
+            for y in 0..tb.h as usize {
+                let quelle = std::slice::from_raw_parts(karte.bits.add(y * karte.pitch as usize), zeile);
+                daten[y * zeile..(y + 1) * zeile].copy_from_slice(quelle);
+            }
+            let _ = lesbar.Unmap();
+            // vormultipliziert -> gerade (ffmpeg overlay erwartet gerades Alpha)
+            for p in daten.chunks_exact_mut(4) {
+                let a = p[3] as u32;
+                if a > 0 && a < 255 {
+                    for c in &mut p[..3] {
+                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                    }
+                }
+            }
+            Some((daten, tb.x, tb.y, tb.w, tb.h))
+        }
+    }
+}
+
+/// Gerenderter Text: Bild (vormultipliziert) und Lage im Projektbild in Pixeln
+struct TextBild {
+    bild: ID2D1Bitmap1,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
 }
 
 fn bildschirm_hz() -> f64 {

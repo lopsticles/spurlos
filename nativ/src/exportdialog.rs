@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use crate::app::timecode;
 use crate::dateiwahl::{Dateiwahl, Ergebnis};
 use crate::dekoder::Weck;
-use crate::export::{self, Auftrag, Codec, Export, ExportClip, ExportTonClip, Phase, Qualitaet};
-use crate::grafik::{Farbe, Stil, R};
+use crate::export::{self, Auftrag, Codec, Export, ExportClip, ExportText, ExportTonClip, ExportUeberClip, Phase, Qualitaet};
+use crate::grafik::{Farbe, Grafik, Stil, R};
+use crate::projekt::TextClip;
 use crate::medien::{fps_text, Art};
 use crate::ui::{self, sym, KnopfArt, Taste, Ui};
 
@@ -21,6 +22,8 @@ pub enum DialogErgebnis {
 pub struct ExportKontext<'a> {
     pub clips: Vec<ExportClip>,
     pub ton_clips: Vec<ExportTonClip>,
+    pub ueber_clips: Vec<ExportUeberClip>,
+    pub text_clips: Vec<TextClip>,
     pub aufloesung: (u32, u32),
     pub fps: f64,
     pub ffmpeg: Option<&'a std::path::Path>,
@@ -37,6 +40,8 @@ pub struct ExportDialog {
     hdr_behalten: bool,
     browser: Option<Dateiwahl>,
     export: Option<Export>,
+    /// Nur Test: beim naechsten Zeichnen sofort hierhin exportieren
+    sofort: Option<PathBuf>,
     fehler: Option<String>,
 }
 
@@ -64,16 +69,23 @@ impl ExportDialog {
             hdr_behalten: false,
             browser: None,
             export: None,
+            sofort: None,
             fehler: None,
         }
     }
 
     /// Nur Test: sofort mit den Voreinstellungen nach `ziel` exportieren
-    pub fn sofort_starten(&mut self, k: &ExportKontext, ziel: PathBuf) {
+    pub fn sofort_starten(&mut self, ziel: PathBuf) {
+        self.sofort = Some(ziel);
+    }
+
+    fn sofort_ausfuehren(&mut self, g: &Grafik, k: &ExportKontext, ziel: PathBuf) {
         let (b, h) = k.aufloesung;
         let a = Auftrag {
             clips: k.clips.clone(),
             ton_clips: k.ton_clips.clone(),
+            ueber_clips: k.ueber_clips.clone(),
+            texte: texte_rendern(g, &k.text_clips, b & !1, h & !1),
             breite: b & !1,
             hoehe: h & !1,
             fps: k.fps,
@@ -134,6 +146,9 @@ impl ExportDialog {
     }
 
     pub fn zeichnen(&mut self, ui: &Ui, fenster: R, k: &ExportKontext, ist_quelle: impl Fn(&std::path::Path) -> bool) -> DialogErgebnis {
+        if let Some(z) = self.sofort.take() {
+            self.sofort_ausfuehren(ui.g, k, z);
+        }
         // Ordner-Browser obenauf
         if let Some(mut b) = self.browser.take() {
             match b.zeichnen(ui, fenster) {
@@ -237,7 +252,8 @@ impl ExportDialog {
 
         // HDR (nur wenn HDR-Clips dabei sind)
         let hdr_clips = k.clips.iter().filter(|c| c.info.video.as_ref().and_then(|v| v.hdr).is_some()).count();
-        let alle_hdr = hdr_clips == k.clips.len() && k.clips.iter().all(|c| c.info.art == Art::Video);
+        let ueber_hdr = k.ueber_clips.iter().all(|c| c.info.art == Art::Video && c.info.video.as_ref().and_then(|v| v.hdr).is_some());
+        let alle_hdr = hdr_clips == k.clips.len() && k.clips.iter().all(|c| c.info.art == Art::Video) && ueber_hdr;
         let behalten_moeglich = alle_hdr && self.codec != Codec::H264;
         if !behalten_moeglich {
             self.hdr_behalten = false;
@@ -260,7 +276,7 @@ impl ExportDialog {
         }
 
         // Hinweise
-        let dauer: f64 = k.clips.iter().map(crate::export::ExportClip::dauer).sum();
+        let dauer: f64 = k.clips.iter().map(crate::export::ExportClip::dauer).sum::<f64>() - k.clips.iter().skip(1).filter(|c| c.uebergang.art != crate::projekt::UeArt::Keiner).map(|c| c.uebergang.dauer).sum::<f64>();
         let info = format!(
             "{} Clips · {} · Ton AAC 192 kbit/s · Metadaten (z. B. GPS) werden nicht übernommen",
             k.clips.len(),
@@ -295,6 +311,8 @@ impl ExportDialog {
             let a = Auftrag {
                 clips: k.clips.clone(),
                 ton_clips: k.ton_clips.clone(),
+                ueber_clips: k.ueber_clips.clone(),
+                texte: texte_rendern(g, &k.text_clips, b, h),
                 breite: b,
                 hoehe: h,
                 fps: raten[self.bildrate],
@@ -406,4 +424,26 @@ fn minuten(s: f64) -> String {
     } else {
         format!("{}:{:02}", s / 60, s % 60)
     }
+}
+
+/// Texte fuer den Export rendern (gleicher Renderer wie die Vorschau, nur RAM)
+fn texte_rendern(g: &Grafik, texte: &[TextClip], b: u32, h: u32) -> Vec<ExportText> {
+    texte
+        .iter()
+        .filter_map(|c| {
+            let (pixel, x, y, w, hh) = g.text_pixel(&c.text, &c.stil, b, h)?;
+            Some(ExportText {
+                pixel: std::sync::Arc::new(pixel),
+                x,
+                y,
+                w,
+                h: hh,
+                start: c.start,
+                dauer: c.dauer,
+                deckkraft: c.stil.deckkraft,
+                einblenden: c.stil.einblenden,
+                ausblenden: c.stil.ausblenden,
+            })
+        })
+        .collect()
 }

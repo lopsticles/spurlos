@@ -54,6 +54,8 @@ pub enum Ergebnis {
     Importieren(Vec<PathBuf>),
     /// Modus Zielordner: dieser Ordner wurde gewaehlt
     Ordner(PathBuf),
+    /// Modus Projekt: diese Projektdatei oeffnen
+    Projekt(PathBuf),
 }
 
 pub struct Dateiwahl {
@@ -70,6 +72,8 @@ pub struct Dateiwahl {
     sichtbare_zeilen: usize,
     /// Nur Ordner zeigen und einen Zielordner waehlen (Export)
     nur_ordner: bool,
+    /// Projektdateien statt Medien zeigen, eine davon oeffnen
+    projekte: bool,
 }
 
 impl Dateiwahl {
@@ -105,6 +109,7 @@ impl Dateiwahl {
             orte,
             sichtbare_zeilen: 10,
             nur_ordner: false,
+            projekte: false,
         };
         d.oeffnen(start);
         d
@@ -119,6 +124,15 @@ impl Dateiwahl {
         d
     }
 
+    /// Projektdatei oeffnen (nur Ordner und *.veprojekt sichtbar)
+    pub fn projekt(start: Option<PathBuf>) -> Dateiwahl {
+        let mut d = Dateiwahl::neu(None);
+        d.projekte = true;
+        let start = start.filter(|p| p.is_dir()).or_else(|| d.orte.iter().find(|o| o.name == "Dokumente").map(|o| o.pfad.clone())).or_else(|| d.ordner.clone());
+        d.oeffnen(start);
+        d
+    }
+
     pub fn ordner(&self) -> Option<&Path> {
         self.ordner.as_deref()
     }
@@ -127,7 +141,7 @@ impl Dateiwahl {
         self.fehler = None;
         let (eintraege, fehler) = match &ordner {
             None => (laufwerke(), None),
-            Some(p) => match ordner_lesen(p) {
+            Some(p) => match ordner_lesen(p, self.projekte) {
                 Ok(e) => (e, None),
                 Err(e) => (Vec::new(), Some(e)),
             },
@@ -212,6 +226,8 @@ impl Dateiwahl {
             Ergebnis::Offen
         } else if e.cloud {
             Ergebnis::Offen
+        } else if self.projekte {
+            Ergebnis::Projekt(e.pfad.clone())
         } else {
             if !self.auswahl[i] {
                 self.klick_auf(i, false, false);
@@ -259,7 +275,13 @@ impl Dateiwahl {
 
         // Kopf
         let (kopf, rest) = dlg.oben_ab(50.0);
-        let titel = if self.nur_ordner { "Zielordner wählen" } else { "Medien importieren" };
+        let titel = if self.nur_ordner {
+            "Zielordner wählen"
+        } else if self.projekte {
+            "Projekt öffnen"
+        } else {
+            "Medien importieren"
+        };
         g.text(titel, kopf.innen_xy(18.0, 0.0), Stil::ui(15.0).fett(), ui::TEXT);
         let x = R::neu(kopf.rechts() - 44.0, kopf.y + 9.0, 32.0, 32.0);
         if ui.knopf(x, Some(sym::SCHLIESSEN), "", KnopfArt::Flach, true) {
@@ -292,6 +314,12 @@ impl Dateiwahl {
             if ui.knopf(imp, Some(sym::ORDNER), "Diesen Ordner wählen", KnopfArt::Primaer, self.ordner.is_some()) {
                 if let Some(o) = self.ordner.clone() {
                     ergebnis = Ergebnis::Ordner(o);
+                }
+            }
+        } else if self.projekte {
+            if ui.knopf(imp, Some(sym::OEFFNEN), "Öffnen", KnopfArt::Primaer, anzahl == 1) {
+                if let Some(p) = self.gewaehlt().into_iter().next() {
+                    ergebnis = Ergebnis::Projekt(p);
                 }
             }
         } else {
@@ -358,7 +386,7 @@ impl Dateiwahl {
                 Taste::Enter => {
                     if let Some(c) = self.cursor {
                         ergebnis = self.aktivieren(c);
-                    } else if anzahl > 0 {
+                    } else if anzahl > 0 && !self.projekte {
                         ergebnis = Ergebnis::Importieren(self.gewaehlt());
                     }
                 }
@@ -402,7 +430,11 @@ impl Dateiwahl {
             return None;
         }
         if self.eintraege.is_empty() {
-            let t = if self.ordner.is_some() { "Keine Ordner oder Mediendateien hier." } else { "Keine Laufwerke gefunden." };
+            let t = match (&self.ordner, self.projekte) {
+                (None, _) => "Keine Laufwerke gefunden.",
+                (Some(_), true) => "Keine Ordner oder Projekte hier.",
+                (Some(_), false) => "Keine Ordner oder Mediendateien hier.",
+            };
             g.text(t, inhalt.innen(16.0).oben_ab(30.0).0, Stil::ui(13.0), ui::LEISE);
             return None;
         }
@@ -437,6 +469,8 @@ impl Dateiwahl {
                 sym::ORDNER
             } else if e.cloud {
                 sym::WOLKE
+            } else if ist_projekt(&e.pfad) {
+                sym::DOKUMENT
             } else {
                 match medien::art_nach_endung(&e.pfad) {
                     medien::Art::Audio => sym::TON,
@@ -496,7 +530,11 @@ fn ort_zeile(ui: &Ui, r: R, symbol: &str, name: &str, aktiv: bool) -> bool {
     ui.klick(r)
 }
 
-fn ordner_lesen(p: &Path) -> Result<Vec<Eintrag>, String> {
+fn ist_projekt(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::projektdatei::ENDUNG))
+}
+
+fn ordner_lesen(p: &Path, projekte: bool) -> Result<Vec<Eintrag>, String> {
     let it = std::fs::read_dir(p).map_err(|e| format!("Ordner nicht lesbar: {e}"))?;
     let mut v = Vec::new();
     for e in it.flatten() {
@@ -507,7 +545,7 @@ fn ordner_lesen(p: &Path) -> Result<Vec<Eintrag>, String> {
         }
         let pfad = e.path();
         let ordner = m.is_dir();
-        if !ordner && !medien::ist_medium(&pfad) {
+        if !ordner && !(if projekte { ist_projekt(&pfad) } else { medien::ist_medium(&pfad) }) {
             continue;
         }
         v.push(Eintrag {
