@@ -222,7 +222,7 @@ impl Grafik {
             let pinsel = ctx.CreateSolidColorBrush(&Farbe::hex(0xffffff).d2d(), None)?;
 
             let mut g = Grafik {
-                video: RefCell::new(crate::video::VideoAnzeige::neu(&d3d).map_err(|e| eprintln!("VideoEditor: Videoanzeige: {e}")).ok()),
+                video: RefCell::new(crate::video::VideoAnzeige::neu(&d3d).map_err(|e| eprintln!("Spurlos: Videoanzeige: {e}")).ok()),
                 bildrate: bildschirm_hz(),
                 bitmaps: RefCell::new(HashMap::new()),
                 _d3d: d3d,
@@ -420,7 +420,7 @@ impl Grafik {
             Some(v) => match v.hochladen(e, &self.ctx, b, drehung, einst) {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!("VideoEditor: Bild anzeigen: {e}");
+                    eprintln!("Spurlos: Bild anzeigen: {e}");
                     false
                 }
             },

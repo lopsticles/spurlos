@@ -1,8 +1,8 @@
 //! Portable Ordnerstruktur: alles liegt neben der exe.
 //!
 //! ```text
-//! VideoEditor\
-//! ├─ VideoEditor.exe
+//! Spurlos\
+//! ├─ Spurlos.exe
 //! ├─ ffmpeg.exe              (Export, N4)
 //! ├─ avcodec-*.dll, …        FFmpeg
 //! └─ daten\                  Projekte (nur Pfade+Zeiten), Einstellungen

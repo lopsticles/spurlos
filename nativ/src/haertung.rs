@@ -49,12 +49,12 @@ pub fn prozess_abdichten() {
     // Rust-Paniken: Meldung mit Ort, kein Backtrace mit Speicherinhalt.
     std::panic::set_hook(Box::new(|info| {
         let text = format!("{info}\nFaden: {}", std::thread::current().name().unwrap_or("?"));
-        eprintln!("VideoEditor: interner Fehler: {text}");
+        eprintln!("Spurlos: interner Fehler: {text}");
         fehler_zeigen(&text);
     }));
 }
 
-/// "VideoEditor.exe+0x1234" bzw. "avcodec-63.dll+0x5678" (nur Debug)
+/// "Spurlos.exe+0x1234" bzw. "avcodec-63.dll+0x5678" (nur Debug)
 #[cfg(debug_assertions)]
 fn modul_und_versatz(adresse: usize) -> String {
     use windows::core::PCWSTR;
@@ -81,9 +81,9 @@ fn modul_und_versatz(adresse: usize) -> String {
 fn fehler_zeigen(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST};
     let t = HSTRING::from(format!(
-        "Der VideoEditor ist auf einen internen Fehler gestoßen und wird beendet.\n\n{text}\n\nBitte diese Meldung weitergeben (es wurde nichts gespeichert)."
+        "Spurlos ist auf einen internen Fehler gestoßen und wird beendet.\n\n{text}\n\nBitte diese Meldung weitergeben (es wurde nichts gespeichert)."
     ));
     unsafe {
-        MessageBoxW(None, &t, &HSTRING::from("VideoEditor – Fehler"), MB_OK | MB_ICONERROR | MB_TOPMOST);
+        MessageBoxW(None, &t, &HSTRING::from("Spurlos – Fehler"), MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
 }

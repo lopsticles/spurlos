@@ -1,5 +1,5 @@
 /*
- * Eigene Bruecke zwischen VideoEditor (Rust) und den FFmpeg-Bibliotheken.
+ * Eigene Bruecke zwischen Spurlos (Rust) und den FFmpeg-Bibliotheken.
  *
  * Warum C: Die Strukturen von FFmpeg werden hier gegen die echten Header
  * uebersetzt und stimmen damit garantiert. Rust sieht nur flache Funktionen

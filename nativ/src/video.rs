@@ -209,7 +209,7 @@ fn uebersetzen(einstieg: PCSTR, ziel: PCSTR) -> Result<Vec<u8>> {
         if let Err(e) = r {
             if let Some(f) = fehler {
                 let t = std::slice::from_raw_parts(f.GetBufferPointer() as *const u8, f.GetBufferSize());
-                eprintln!("VideoEditor: Shader: {}", String::from_utf8_lossy(t));
+                eprintln!("Spurlos: Shader: {}", String::from_utf8_lossy(t));
             }
             return Err(e);
         }

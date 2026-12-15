@@ -1,13 +1,13 @@
-# Windows-Reste abdichten (aus dem Videoeditor-Plan). Braucht Adminrechte.
+# Windows-Reste abdichten fuer Spurlos. Braucht Adminrechte.
 #
 # 1. Auslagerungsdatei beim Herunterfahren leeren (ClearPageFileAtShutdown).
 #    Nebenwirkung: Herunterfahren dauert etwas laenger (je nach RAM einige Sekunden
 #    bis wenige Minuten). Gilt systemweit, wirkt nach dem naechsten Neustart.
-# 2. Windows-Fehlerberichterstattung legt fuer VideoEditor.exe und ffmpeg.exe
+# 2. Windows-Fehlerberichterstattung legt fuer Spurlos.exe und ffmpeg.exe
 #    keine Speicherabbilder an (WER LocalDumps, DumpCount=0).
 #    Der Videoeditor selbst nimmt sich zusaetzlich von WER aus und legt keine
 #    eigenen Dumps an.
-# 3. Windows-Firewall: ein- und ausgehender Verkehr wird fuer VideoEditor.exe und
+# 3. Windows-Firewall: ein- und ausgehender Verkehr wird fuer Spurlos.exe und
 #    ffmpeg.exe gesperrt. Das Programm enthaelt keinen Netzwerkcode und ffmpeg liest
 #    nur lokale Dateien (protocol_whitelist=file) - die Regeln sind die zweite
 #    Schicht. Sie haengen am Pfad: nach dem Verschieben des Programmordners das
@@ -19,7 +19,7 @@
 #   powershell -ExecutionPolicy Bypass -File werkzeuge\haerten.ps1
 #   powershell -ExecutionPolicy Bypass -File werkzeuge\haerten.ps1 -Rueckgaengig
 #
-# -Programmordner: Ordner mit VideoEditor.exe (Standard: release\VideoEditor-nativ)
+# -Programmordner: Ordner mit Spurlos.exe (Standard: release\VideoEditor-nativ)
 
 param(
     [switch]$Rueckgaengig,
@@ -34,11 +34,13 @@ if (-not $istAdmin) {
 
 $mm  = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
 $wer = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
-$programme = @("VideoEditor.exe", "ffmpeg.exe")
-# Eintraege der frueheren WebView2-Version, werden beim Zuruecksetzen mit entfernt
-$alt = @("msedgewebview2.exe")
+$programme = @("Spurlos.exe", "ffmpeg.exe")
+# Eintraege frueherer Versionen (WebView2, Name "VideoEditor"), werden mit entfernt
+$alt = @("msedgewebview2.exe", "VideoEditor.exe")
 
-$regelGruppe = "VideoEditor offline"
+$regelGruppe = "Spurlos offline"
+Remove-NetFirewallRule -Group "VideoEditor offline" -ErrorAction SilentlyContinue
+foreach ($p in $alt) { Remove-Item (Join-Path $wer $p) -Recurse -ErrorAction SilentlyContinue }
 
 if ($Rueckgaengig) {
     Remove-NetFirewallRule -Group $regelGruppe -ErrorAction SilentlyContinue
@@ -62,7 +64,7 @@ Remove-NetFirewallRule -Group $regelGruppe -ErrorAction SilentlyContinue
 $dateien = $programme | ForEach-Object { Join-Path $Programmordner $_ } | Where-Object { Test-Path $_ }
 foreach ($d in $dateien) {
     foreach ($richtung in "Outbound", "Inbound") {
-        New-NetFirewallRule -DisplayName "VideoEditor sperren ($richtung): $(Split-Path $d -Leaf)" `
+        New-NetFirewallRule -DisplayName "Spurlos sperren ($richtung): $(Split-Path $d -Leaf)" `
             -Group $regelGruppe -Direction $richtung -Program $d -Action Block -Profile Any | Out-Null
     }
 }
@@ -72,7 +74,7 @@ $fremd = Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProd
 if ($fremd) {
     Write-Host ("ACHTUNG: Aktive Fremd-Firewall ({0}) - die Windows-Firewall-Regeln oben werden dann NICHT angewendet." -f ($fremd.displayName -join ", ")) -ForegroundColor Yellow
     Write-Host "Das Programm enthaelt keinen Netzwerkcode; ffmpeg liest nur lokale Dateien." -ForegroundColor Yellow
-    Write-Host "Fuer die zweite Schicht dort sperren: VideoEditor.exe, ffmpeg.exe" -ForegroundColor Yellow
+    Write-Host "Fuer die zweite Schicht dort sperren: Spurlos.exe, ffmpeg.exe" -ForegroundColor Yellow
 }
 
 Write-Host "Auslagerungsdatei wird beim Herunterfahren geleert:  ja" -ForegroundColor Green

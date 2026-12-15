@@ -1,4 +1,4 @@
-//! VideoEditor – native Oberflaeche.
+//! Spurlos – native Oberflaeche.
 //!
 //! Grundsatz: alles selbst gebaut ausser FFmpeg. Fenster, Zeichnen, Bedien-
 //! elemente und Datei-Browser laufen direkt ueber die in Windows eingebauten
@@ -89,7 +89,7 @@ impl Fenster {
                     self.grafik = Some(g);
                 }
                 Err(e) => {
-                    eprintln!("VideoEditor: Grafik nicht verfuegbar: {e}");
+                    eprintln!("Spurlos: Grafik nicht verfuegbar: {e}");
                     return;
                 }
             }
@@ -355,7 +355,7 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instanz: HINSTANCE = GetModuleHandleW(None)?.into();
-        let klasse = w!("VideoEditorFenster");
+        let klasse = w!("SpurlosFenster");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(fensterproc),
@@ -373,7 +373,7 @@ fn main() -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             klasse,
-            w!("VideoEditor"),
+            w!("Spurlos"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

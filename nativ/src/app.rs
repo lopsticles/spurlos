@@ -797,7 +797,7 @@ impl App {
         g.linie((r.x, r.unten() - 0.5), (r.rechts(), r.unten() - 0.5), ui::RAND, 1.0);
         let innen = r.innen_xy(14.0, 7.0);
         let (marke, rest) = innen.links_ab(118.0);
-        g.text("VideoEditor", marke, Stil::ui(14.0).fett(), ui::AKZENT);
+        g.text("Spurlos", marke, Stil::ui(14.0).fett(), ui::AKZENT);
         let bw = ui.knopf_breite(true, "Importieren");
         let (imp, rest) = rest.links_ab(bw);
         if ui.knopf(imp, Some(sym::PLUS), "Importieren", KnopfArt::Normal, true) {

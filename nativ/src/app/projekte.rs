@@ -102,7 +102,7 @@ impl Verwaltung {
                     Frage {
                         titel: "Projekt wiederherstellen?".into(),
                         text: format!(
-                            "Der VideoEditor wurde zuletzt beendet, ohne das Projekt „{name}“ zu speichern. \
+                            "Spurlos wurde zuletzt beendet, ohne das Projekt „{name}“ zu speichern. \
                              Soll der automatisch gesicherte Stand wiederhergestellt werden?"
                         ),
                         knoepfe: vec!["Wiederherstellen", "Verwerfen"],
@@ -198,7 +198,7 @@ impl App {
 
     /// Fenstertitel: Projektname, * bei ungespeicherten Aenderungen
     pub fn titel(&self) -> String {
-        format!("{}{} – VideoEditor", self.pv.name(), if self.pv.geaendert { " *" } else { "" })
+        format!("{}{} – Spurlos", self.pv.name(), if self.pv.geaendert { " *" } else { "" })
     }
 
     /// Jedes Bild (aus `abholen`): Laden abschliessen, Aenderungen pruefen, sichern.

@@ -4,8 +4,8 @@
 1 24 "videoeditor.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,3,0,0
-PRODUCTVERSION  0,3,0,0
+FILEVERSION     0,3,1,0
+PRODUCTVERSION  0,3,1,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -16,14 +16,14 @@ BEGIN
     BEGIN
         BLOCK "040704b0"
         BEGIN
-            VALUE "CompanyName",      "VideoEditor"
-            VALUE "FileDescription",  "VideoEditor"
-            VALUE "FileVersion",      "0.3.0"
-            VALUE "InternalName",     "VideoEditor"
+            VALUE "CompanyName",      "Lopsticles"
+            VALUE "FileDescription",  "Spurlos - privater Videoeditor"
+            VALUE "FileVersion",      "0.3.1"
+            VALUE "InternalName",     "Spurlos"
             VALUE "LegalCopyright",   "GPL-3.0"
-            VALUE "OriginalFilename", "VideoEditor.exe"
-            VALUE "ProductName",      "VideoEditor"
-            VALUE "ProductVersion",   "0.3.0"
+            VALUE "OriginalFilename", "Spurlos.exe"
+            VALUE "ProductName",      "Spurlos"
+            VALUE "ProductVersion",   "0.3.1"
         END
     END
     BLOCK "VarFileInfo"

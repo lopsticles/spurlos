@@ -1,7 +1,7 @@
 # Baut den portablen Programmordner:
 #
 #   release\VideoEditor-nativ\
-#   ├─ VideoEditor.exe
+#   ├─ Spurlos.exe
 #   ├─ ffmpeg.exe              (Export)
 #   ├─ avcodec-*.dll, …        FFmpeg (gpl-shared, Version fest in nativ\ffmpeg)
 #   ├─ FFMPEG-LICENSE.txt
@@ -31,7 +31,7 @@ if (Test-Path $ziel) {
 }
 New-Item -ItemType Directory -Force (Join-Path $ziel "daten") | Out-Null
 
-Copy-Item "target\release\VideoEditor.exe" $ziel
+Copy-Item "target\release\Spurlos.exe" $ziel
 Copy-Item "ffmpeg\bin\*.dll", "ffmpeg\bin\ffmpeg.exe" $ziel
 Copy-Item "ffmpeg\LICENSE.txt" (Join-Path $ziel "FFMPEG-LICENSE.txt")
 Copy-Item (Join-Path $wurzel "LICENSE") (Join-Path $ziel "LICENSE.txt")

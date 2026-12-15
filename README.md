@@ -46,13 +46,13 @@ thumbnails, caches or temp files, contains no network code and strips source met
   daneben. Löschen des Ordners entfernt das Programm vollständig.
 
 Optional, als Administrator: `werkzeuge\haerten.ps1` lässt Windows die Auslagerungsdatei
-beim Herunterfahren leeren, schaltet Absturzabbilder für `VideoEditor.exe` und
+beim Herunterfahren leeren, schaltet Absturzabbilder für `Spurlos.exe` und
 `ffmpeg.exe` ab und sperrt beide zusätzlich in der Windows-Firewall
 (`-Rueckgaengig` macht alles rückgängig).
 
 ## Herunterladen und starten
 
-Unter [Releases](../../releases) liegt eine Zip-Datei: entpacken, `VideoEditor.exe`
+Unter [Releases](../../releases) liegt eine Zip-Datei: entpacken, `Spurlos.exe`
 starten. Keine Installation nötig. Voraussetzung: Windows 10/11 (64 Bit) mit einer
 Direct3D-11-fähigen Grafikkarte.
 

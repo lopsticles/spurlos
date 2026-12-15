@@ -22,6 +22,8 @@ use crate::medien::MedienInfo;
 use crate::projekt::{BildEinst, Clip, FreiClip, Lage, Projekt, TextClip, TextStil, TonEinst, UeArt, Uebergang, BILDSPUREN_MAX, TEMPO_MAX, TEMPO_MIN, TEXTSPUREN_MAX, TONSPUREN_MAX, UE_MAX, UE_MIN};
 
 pub const ENDUNG: &str = "veprojekt";
+/// Kennung der ersten Zeile. Bleibt trotz des Namens "Spurlos" so, damit
+/// bestehende Projektdateien weiter geoeffnet werden koennen.
 const KENNUNG: &str = "VideoEditor-Projekt";
 const VERSION: u32 = 1;
 
@@ -306,9 +308,9 @@ pub fn lesen(text: &str) -> Result<Inhalt, String> {
     let version = kopf
         .strip_prefix(KENNUNG)
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .ok_or_else(|| "Das ist keine Projektdatei des VideoEditors.".to_string())?;
+        .ok_or_else(|| "Das ist keine Projektdatei von Spurlos.".to_string())?;
     if version > VERSION {
-        return Err("Die Projektdatei stammt aus einer neueren Version des VideoEditors.".into());
+        return Err("Die Projektdatei stammt aus einer neueren Version von Spurlos.".into());
     }
     let mut inh = Inhalt::default();
     for z in zeilen {

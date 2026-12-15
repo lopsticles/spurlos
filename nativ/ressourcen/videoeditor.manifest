@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="VideoEditor" version="0.3.0.0" processorArchitecture="amd64"/>
-  <description>VideoEditor - privater Videoeditor</description>
+  <assemblyIdentity type="win32" name="Spurlos" version="0.3.1.0" processorArchitecture="amd64"/>
+  <description>Spurlos - privater Videoeditor</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
