@@ -34,6 +34,21 @@ New-Item -ItemType Directory -Force (Join-Path $ziel "daten") | Out-Null
 Copy-Item "target\release\VideoEditor.exe" $ziel
 Copy-Item "ffmpeg\bin\*.dll", "ffmpeg\bin\ffmpeg.exe" $ziel
 Copy-Item "ffmpeg\LICENSE.txt" (Join-Path $ziel "FFMPEG-LICENSE.txt")
+Copy-Item (Join-Path $wurzel "LICENSE") (Join-Path $ziel "LICENSE.txt")
+Copy-Item (Join-Path $wurzel "README.md") $ziel
+
+# GPL: woher die mitgelieferten FFmpeg-Dateien stammen (Version aus der exe selbst)
+$ffv = (& "ffmpeg\bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1)
+@"
+Die mitgelieferten FFmpeg-Dateien (ffmpeg.exe, av*.dll, sw*.dll) sind unveraendert
+aus den Builds von BtbN (gpl-shared, GPL Version 3) uebernommen.
+
+$ffv
+
+Quellcode FFmpeg:          https://git.ffmpeg.org/ffmpeg.git  (Tag/Commit aus der Versionszeile oben)
+Build-Skripte und Quellen: https://github.com/BtbN/FFmpeg-Builds
+Lizenz:                    FFMPEG-LICENSE.txt
+"@ | Set-Content -Encoding utf8 (Join-Path $ziel "FFMPEG-QUELLEN.txt")
 
 $groesse = (Get-ChildItem $ziel -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 "Fertig: $ziel  ({0:N0} MB)" -f $groesse

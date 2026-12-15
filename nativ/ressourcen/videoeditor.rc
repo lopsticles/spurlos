@@ -20,7 +20,7 @@ BEGIN
             VALUE "FileDescription",  "VideoEditor"
             VALUE "FileVersion",      "0.3.0"
             VALUE "InternalName",     "VideoEditor"
-            VALUE "LegalCopyright",   "Privat"
+            VALUE "LegalCopyright",   "GPL-3.0"
             VALUE "OriginalFilename", "VideoEditor.exe"
             VALUE "ProductName",      "VideoEditor"
             VALUE "ProductVersion",   "0.3.0"
